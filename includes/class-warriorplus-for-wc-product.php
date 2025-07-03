@@ -28,6 +28,10 @@ class WarriorPlus_For_WC_Product {
 		add_filter('woocommerce_product_data_tabs', array($this, 'add_product_data_tab'));
 		add_action('woocommerce_product_data_panels', array($this, 'add_product_data_panel'));
 		add_action('woocommerce_process_product_meta', array($this, 'save_product_data'));
+		
+		// Add variation support for variable products
+		add_action('woocommerce_product_after_variable_attributes', array($this, 'add_variation_settings'), 10, 3);
+		add_action('woocommerce_save_product_variation', array($this, 'save_variation_settings'), 10, 2);
 	}
 	
 	/**
@@ -40,7 +44,7 @@ class WarriorPlus_For_WC_Product {
 		$tabs['warriorplus'] = array(
 			'label' => __('WarriorPlus', 'warriorplus-for-wc'),
 			'target' => 'warriorplus_product_data',
-			'class' => array('show_if_simple', 'show_if_subscription')
+			'class' => array('show_if_simple', 'show_if_subscription', 'show_if_variable')
 		);
 		
 		return $tabs;
@@ -157,6 +161,115 @@ class WarriorPlus_For_WC_Product {
 		
 		// Hook: After product data save
 		do_action('warriorplus_for_wc_after_product_save', $post_id, $_POST);
+		
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
+	}
+	
+	/**
+	 * Add WarriorPlus settings to product variations
+	 *
+	 * @param int $loop Loop counter
+	 * @param array $variation_data Variation data
+	 * @param WP_Post $variation Variation post object
+	 */
+	public function add_variation_settings($loop, $variation_data, $variation) {
+		// Hook: Before variation settings display
+		do_action('warriorplus_for_wc_before_variation_settings', $loop, $variation_data, $variation);
+		
+		echo '<div class="options_group form-row form-row-full">';
+		echo '<h4>' . esc_html__('WarriorPlus Settings', 'warriorplus-for-wc') . '</h4>';
+		
+		// WarriorPlus Product ID field for variation
+		woocommerce_wp_text_input(array(
+			'id' => '_warriorplus_product_id_' . $loop,
+			'name' => '_warriorplus_product_id[' . $loop . ']',
+			'label' => __('WarriorPlus Product ID', 'warriorplus-for-wc'),
+			'desc_tip' => true,
+			'description' => __('Enter the WarriorPlus product ID for this variation. Leave empty to inherit from parent product.', 'warriorplus-for-wc'),
+			'value' => get_post_meta($variation->ID, '_warriorplus_product_id', true),
+			'wrapper_class' => 'form-row form-row-full'
+		));
+		
+		// Order status setting for variation
+		woocommerce_wp_select(array(
+			'id' => '_warriorplus_order_status_' . $loop,
+			'name' => '_warriorplus_order_status[' . $loop . ']',
+			'label' => __('Order Status After Payment', 'warriorplus-for-wc'),
+			'desc_tip' => true,
+			'description' => __('Select the order status for this variation. Leave empty to inherit from parent product.', 'warriorplus-for-wc'),
+			'value' => get_post_meta($variation->ID, '_warriorplus_order_status', true),
+			'options' => array(
+				'' => __('Inherit from parent', 'warriorplus-for-wc'),
+				'processing' => __('Processing (Recommended)', 'warriorplus-for-wc'),
+				'completed' => __('Completed', 'warriorplus-for-wc')
+			),
+			'wrapper_class' => 'form-row form-row-full'
+		));
+		
+		// Display IPN URL for variation if WarriorPlus Product ID is set
+		$variation_product_id = get_post_meta($variation->ID, '_warriorplus_product_id', true);
+		if (!empty($variation_product_id)) {
+			$ipn_url = home_url('/warriorplus-ipn/' . $variation->post_parent . '/' . $variation->ID);
+			
+			// Hook: Allow filtering of variation IPN URL
+			$ipn_url = apply_filters('warriorplus_for_wc_variation_ipn_url', $ipn_url, $variation->ID, $variation->post_parent, $variation_product_id);
+			
+			echo '<p class="form-field form-row form-row-full">';
+			echo '<label>' . esc_html__('WarriorPlus IPN URL for this Variation', 'warriorplus-for-wc') . '</label>';
+			echo '<input type="text" class="regular-text" value="' . esc_url($ipn_url) . '" readonly style="width: 100%;">';
+			echo '<span class="description">' . esc_html__('Copy this URL and add it to your WarriorPlus product IPN settings for this specific variation.', 'warriorplus-for-wc') . '</span>';
+			echo '</p>';
+		}
+		
+		echo '</div>';
+		
+		// Hook: After variation settings display
+		do_action('warriorplus_for_wc_after_variation_settings', $loop, $variation_data, $variation);
+	}
+	
+	/**
+	 * Save WarriorPlus settings for product variations
+	 *
+	 * @param int $variation_id Variation ID
+	 * @param int $i Loop counter
+	 */
+	public function save_variation_settings($variation_id, $i) {
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- WooCommerce handles nonce verification for variation saves
+		
+		// Hook: Before variation save
+		do_action('warriorplus_for_wc_before_variation_save', $variation_id, $i, $_POST);
+		
+		// Save WarriorPlus Product ID for variation
+		if (isset($_POST['_warriorplus_product_id'][$i])) {
+			$warriorplus_product_id = sanitize_text_field(wp_unslash($_POST['_warriorplus_product_id'][$i]));
+			
+			// Hook: Allow filtering of variation WarriorPlus product ID before save
+			$warriorplus_product_id = apply_filters('warriorplus_for_wc_variation_product_id_before_save', $warriorplus_product_id, $variation_id, $i, $_POST);
+			
+			update_post_meta($variation_id, '_warriorplus_product_id', $warriorplus_product_id);
+			
+			// Hook: After variation WarriorPlus product ID saved
+			do_action('warriorplus_for_wc_variation_product_id_saved', $warriorplus_product_id, $variation_id, $i, $_POST);
+		}
+		
+		// Save order status setting for variation
+		if (isset($_POST['_warriorplus_order_status'][$i])) {
+			$order_status = sanitize_text_field(wp_unslash($_POST['_warriorplus_order_status'][$i]));
+			
+			// Validate the order status value (allow empty for inherit)
+			if (empty($order_status) || in_array($order_status, array('processing', 'completed'), true)) {
+				// Hook: Allow filtering of variation order status before save
+				$order_status = apply_filters('warriorplus_for_wc_variation_order_status_before_save', $order_status, $variation_id, $i, $_POST);
+				
+				update_post_meta($variation_id, '_warriorplus_order_status', $order_status);
+				
+				// Hook: After variation order status saved
+				do_action('warriorplus_for_wc_variation_order_status_saved', $order_status, $variation_id, $i, $_POST);
+			}
+		}
+		
+		// Hook: After variation save
+		do_action('warriorplus_for_wc_after_variation_save', $variation_id, $i, $_POST);
 		
 		// phpcs:enable WordPress.Security.NonceVerification.Missing
 	}

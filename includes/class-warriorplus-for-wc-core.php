@@ -137,6 +137,8 @@ class WarriorPlus_For_WC_Core {
 	 * Add endpoints for IPN
 	 */
 	public function add_endpoints() {
+		// Support both product-only and product-with-variation URLs
+		add_rewrite_rule('^warriorplus-ipn/([^/]*)/([^/]*)/?', 'index.php?warriorplus-ipn=$matches[1]&warriorplus-variation=$matches[2]', 'top');
 		add_rewrite_rule('^warriorplus-ipn/([^/]*)/?', 'index.php?warriorplus-ipn=$matches[1]', 'top');
 		flush_rewrite_rules();
 	}
@@ -149,6 +151,7 @@ class WarriorPlus_For_WC_Core {
 	 */
 	public function add_query_vars($vars) {
 		$vars[] = 'warriorplus-ipn';
+		$vars[] = 'warriorplus-variation';
 		return $vars;
 	}
 	
@@ -160,7 +163,8 @@ class WarriorPlus_For_WC_Core {
 	public function parse_request($wp) {
 		if (array_key_exists('warriorplus-ipn', $wp->query_vars)) {
 			$product_id = $wp->query_vars['warriorplus-ipn'];
-			$this->ipn->process_ipn($product_id);
+			$variation_id = isset($wp->query_vars['warriorplus-variation']) ? $wp->query_vars['warriorplus-variation'] : null;
+			$this->ipn->process_ipn($product_id, $variation_id);
 			exit;
 		}
 	}

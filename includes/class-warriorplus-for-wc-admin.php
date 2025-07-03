@@ -130,6 +130,19 @@ class WarriorPlus_For_WC_Admin {
 					echo '</p>';
 				}
 			}
+			
+			// Show variation information if present
+			if (!empty($warriorplus_data['variation_id'])) {
+				echo '<p><strong>' . esc_html__('Product Variation:', 'warriorplus-for-wc') . '</strong><br>';
+				$variation = wc_get_product($warriorplus_data['variation_id']);
+				if ($variation) {
+					echo '<span>' . esc_html($variation->get_name()) . ' (ID: ' . esc_html($warriorplus_data['variation_id']) . ')</span>';
+				} else {
+					echo '<span>' . esc_html__('Variation ID:', 'warriorplus-for-wc') . ' ' . esc_html($warriorplus_data['variation_id']) . '</span>';
+				}
+				echo '</p>';
+			}
+			
 			echo '</div>';
 		}
 		

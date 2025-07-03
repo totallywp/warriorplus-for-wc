@@ -43,11 +43,12 @@ class WarriorPlus_For_WC_Order {
 	 *
 	 * @param int $wc_product_id WooCommerce product ID
 	 * @param array $post_data IPN POST data
+	 * @param string|null $variation_id Variation ID (optional)
 	 * @return WC_Order|false Order object or false on failure
 	 */
-	public function process_sale($wc_product_id, $post_data) {
+	public function process_sale($wc_product_id, $post_data, $variation_id = null) {
 		// Hook: Before sale processing begins
-		do_action('warriorplus_for_wc_before_sale_processing', $wc_product_id, $post_data);
+		do_action('warriorplus_for_wc_before_sale_processing', $wc_product_id, $post_data, $variation_id);
 		
 		// Get customer information
 		$email = isset($post_data['WP_BUYER_EMAIL']) ? sanitize_email(wp_unslash($post_data['WP_BUYER_EMAIL'])) : '';
@@ -69,23 +70,48 @@ class WarriorPlus_For_WC_Order {
 			'full_name' => $fullname,
 			'address1' => $address1,
 			'address2' => $address2
-		), $post_data);
+		), $post_data, $variation_id);
 		
 		// Create or get WordPress user
 		$user_id = $this->user->create_or_get_user($customer_data['email'], $customer_data['first_name'], $customer_data['last_name']);
 		
 		if (!$user_id) {
 			// Hook: User creation failed
-			do_action('warriorplus_for_wc_user_creation_failed', $customer_data, $post_data);
+			do_action('warriorplus_for_wc_user_creation_failed', $customer_data, $post_data, $variation_id);
 			return false;
 		}
 		
 		// Hook: Before order creation
-		do_action('warriorplus_for_wc_before_order_creation', $user_id, $wc_product_id, $post_data);
+		do_action('warriorplus_for_wc_before_order_creation', $user_id, $wc_product_id, $post_data, $variation_id);
 		
-		// Get the configured order status for this product
-		$product = wc_get_product($wc_product_id);
-		$order_status = get_post_meta($wc_product_id, '_warriorplus_order_status', true);
+		// Determine which product/variation to use and get configuration
+		$product_for_order = null;
+		$config_product_id = $wc_product_id; // Product ID to get configuration from
+		
+		if ($variation_id) {
+			// Validate variation belongs to the parent product
+			$variation = wc_get_product($variation_id);
+			if ($variation && $variation->get_parent_id() == $wc_product_id) {
+				$product_for_order = $variation;
+				$config_product_id = $variation_id; // Use variation for configuration
+			} else {
+				// Invalid variation, fall back to parent product
+				$product_for_order = wc_get_product($wc_product_id);
+				// Hook: Invalid variation specified
+				do_action('warriorplus_for_wc_invalid_variation', $variation_id, $wc_product_id, $post_data);
+			}
+		} else {
+			$product_for_order = wc_get_product($wc_product_id);
+		}
+		
+		if (!$product_for_order) {
+			// Hook: Product not found
+			do_action('warriorplus_for_wc_product_not_found_for_order', $wc_product_id, $variation_id, $post_data);
+			return false;
+		}
+		
+		// Get the configured order status for this product/variation
+		$order_status = get_post_meta($config_product_id, '_warriorplus_order_status', true);
 		
 		// Default to processing if not set
 		if (empty($order_status) || !in_array($order_status, array('processing', 'completed'), true)) {
@@ -93,7 +119,7 @@ class WarriorPlus_For_WC_Order {
 		}
 		
 		// Hook: Allow filtering of order status
-		$order_status = apply_filters('warriorplus_for_wc_sale_order_status', $order_status, $wc_product_id, $product, $post_data);
+		$order_status = apply_filters('warriorplus_for_wc_sale_order_status', $order_status, $wc_product_id, $product_for_order, $post_data, $variation_id);
 		
 		// Create WooCommerce order
 		$order = wc_create_order(array(
@@ -101,7 +127,7 @@ class WarriorPlus_For_WC_Order {
 			'status' => $order_status
 		));
 		
-		$order->add_product($product, 1);
+		$order->add_product($product_for_order, 1);
 		
 		// Set order amount from WarriorPlus
 		if (isset($post_data['WP_SALE_AMOUNT']) && !empty($post_data['WP_SALE_AMOUNT'])) {
@@ -124,7 +150,7 @@ class WarriorPlus_For_WC_Order {
 		}
 		
 		// Hook: After order created but before meta data is added
-		do_action('warriorplus_for_wc_after_order_created', $order, $user_id, $wc_product_id, $post_data);
+		do_action('warriorplus_for_wc_after_order_created', $order, $user_id, $wc_product_id, $post_data, $variation_id);
 		
 		// Add WarriorPlus transaction data as order meta
 		// Collect all WP_ and IPN_ prefixed POST variables
@@ -135,8 +161,14 @@ class WarriorPlus_For_WC_Order {
 			}
 		}
 		
+		// Add variation information if present
+		if ($variation_id) {
+			$wp_data['variation_id'] = $variation_id;
+			$wp_data['variation_product_id'] = $product_for_order->get_id();
+		}
+		
 		// Hook: Allow filtering of WarriorPlus data before storing
-		$wp_data = apply_filters('warriorplus_for_wc_sale_warriorplus_data', $wp_data, $order, $post_data);
+		$wp_data = apply_filters('warriorplus_for_wc_sale_warriorplus_data', $wp_data, $order, $post_data, $variation_id);
 		
 		// Store WarriorPlus data and transaction ID
 		$order->update_meta_data('_warriorplus_data', $wp_data);
@@ -148,28 +180,28 @@ class WarriorPlus_For_WC_Order {
 		if (isset($post_data[$affiliate_key]) && !empty($post_data[$affiliate_key])) {
 			$affiliate_id = sanitize_text_field(wp_unslash($post_data[$affiliate_key]));
 			// Hook: Allow filtering of affiliate ID
-			$affiliate_id = apply_filters('warriorplus_for_wc_affiliate_id', $affiliate_id, $order, $post_data);
+			$affiliate_id = apply_filters('warriorplus_for_wc_affiliate_id', $affiliate_id, $order, $post_data, $variation_id);
 			$order->update_meta_data('_warriorplus_affiliate_id', $affiliate_id);
 			
 			// Hook: After affiliate data is stored
-			do_action('warriorplus_for_wc_affiliate_data_stored', $affiliate_id, $order, $post_data);
+			do_action('warriorplus_for_wc_affiliate_data_stored', $affiliate_id, $order, $post_data, $variation_id);
 		}
 		
 		$order->save();
 		
 		// Hook: Before payment completion
-		do_action('warriorplus_for_wc_before_payment_complete', $order, $wp_txnid, $post_data);
+		do_action('warriorplus_for_wc_before_payment_complete', $order, $wp_txnid, $post_data, $variation_id);
 		
 		$order->payment_complete($wp_txnid);
 		
 		// Hook: After payment completion
-		do_action('warriorplus_for_wc_after_payment_complete', $order, $wp_txnid, $post_data);
+		do_action('warriorplus_for_wc_after_payment_complete', $order, $wp_txnid, $post_data, $variation_id);
 		
 		// Trigger notifications
 		$this->send_new_order_notifications($order->get_id());
 		
 		// Hook: After sale processing completes
-		do_action('warriorplus_for_wc_after_sale_processing', $order, $user_id, $wp_data, $post_data);
+		do_action('warriorplus_for_wc_after_sale_processing', $order, $user_id, $wp_data, $post_data, $variation_id);
 		
 		return $order;
 	}
@@ -179,14 +211,15 @@ class WarriorPlus_For_WC_Order {
 	 *
 	 * @param string $transaction_id Transaction ID
 	 * @param array $post_data IPN POST data
+	 * @param string|null $variation_id Variation ID (optional)
 	 * @return WC_Order_Refund|false
 	 */
-	public function process_refund($transaction_id, $post_data) {
+	public function process_refund($transaction_id, $post_data, $variation_id = null) {
 		// Hook: Before refund processing begins
-		do_action('warriorplus_for_wc_before_refund_processing', $transaction_id, $post_data);
+		do_action('warriorplus_for_wc_before_refund_processing', $transaction_id, $post_data, $variation_id);
 		
 		// Hook: Allow filtering of transaction ID
-		$transaction_id = apply_filters('warriorplus_for_wc_refund_transaction_id', $transaction_id, $post_data);
+		$transaction_id = apply_filters('warriorplus_for_wc_refund_transaction_id', $transaction_id, $post_data, $variation_id);
 		
 		// Find order with this transaction ID
 		$orders = wc_get_orders(array(
@@ -197,7 +230,7 @@ class WarriorPlus_For_WC_Order {
 		
 		if (empty($orders)) {
 			// Hook: Order not found for refund
-			do_action('warriorplus_for_wc_refund_order_not_found', $transaction_id, $post_data);
+			do_action('warriorplus_for_wc_refund_order_not_found', $transaction_id, $post_data, $variation_id);
 			return false;
 		}
 		
@@ -205,13 +238,13 @@ class WarriorPlus_For_WC_Order {
 		$order_id = $order->get_id();
 		
 		// Hook: Order found for refund
-		do_action('warriorplus_for_wc_refund_order_found', $order, $transaction_id, $post_data);
+		do_action('warriorplus_for_wc_refund_order_found', $order, $transaction_id, $post_data, $variation_id);
 		
 		// Process refund
 		$refund_amount = isset($post_data['WP_SALE_AMOUNT']) ? sanitize_text_field(wp_unslash($post_data['WP_SALE_AMOUNT'])) : $order->get_total();
 		
 		// Hook: Allow filtering of refund amount
-		$refund_amount = apply_filters('warriorplus_for_wc_refund_amount', $refund_amount, $order, $post_data);
+		$refund_amount = apply_filters('warriorplus_for_wc_refund_amount', $refund_amount, $order, $post_data, $variation_id);
 		
 		$refund = wc_create_refund(array(
 			'order_id' => $order_id,
@@ -220,12 +253,12 @@ class WarriorPlus_For_WC_Order {
 		));
 		
 		// Hook: After refund created
-		do_action('warriorplus_for_wc_after_refund_created', $refund, $order, $transaction_id, $post_data);
+		do_action('warriorplus_for_wc_after_refund_created', $refund, $order, $transaction_id, $post_data, $variation_id);
 		
 		$order->update_status('refunded', 'WarriorPlus refund processed - Transaction: ' . $transaction_id);
 		
 		// Hook: After refund processing completes
-		do_action('warriorplus_for_wc_after_refund_processing', $refund, $order, $transaction_id, $post_data);
+		do_action('warriorplus_for_wc_after_refund_processing', $refund, $order, $transaction_id, $post_data, $variation_id);
 		
 		return $refund;
 	}
@@ -235,14 +268,15 @@ class WarriorPlus_For_WC_Order {
 	 *
 	 * @param string $transaction_id Transaction ID
 	 * @param array $post_data IPN POST data
+	 * @param string|null $variation_id Variation ID (optional)
 	 * @return bool Success status
 	 */
-	public function process_cancel_rebill($transaction_id, $post_data) {
+	public function process_cancel_rebill($transaction_id, $post_data, $variation_id = null) {
 		// Hook: Before cancel rebill processing begins
-		do_action('warriorplus_for_wc_before_cancel_rebill_processing', $transaction_id, $post_data);
+		do_action('warriorplus_for_wc_before_cancel_rebill_processing', $transaction_id, $post_data, $variation_id);
 		
 		// Hook: Allow filtering of transaction ID
-		$transaction_id = apply_filters('warriorplus_for_wc_cancel_rebill_transaction_id', $transaction_id, $post_data);
+		$transaction_id = apply_filters('warriorplus_for_wc_cancel_rebill_transaction_id', $transaction_id, $post_data, $variation_id);
 		
 		// Find subscription with this transaction ID
 		// Note: This assumes you're using WooCommerce Subscriptions
@@ -257,7 +291,7 @@ class WarriorPlus_For_WC_Order {
 				$order = reset($orders);
 				
 				// Hook: Order found for cancel rebill
-				do_action('warriorplus_for_wc_cancel_rebill_order_found', $order, $transaction_id, $post_data);
+				do_action('warriorplus_for_wc_cancel_rebill_order_found', $order, $transaction_id, $post_data, $variation_id);
 				
 				$subscriptions = wcs_get_subscriptions_for_order($order->get_id());
 				
@@ -265,18 +299,18 @@ class WarriorPlus_For_WC_Order {
 					$subscription->update_status('cancelled', 'WarriorPlus subscription cancelled - Transaction: ' . $transaction_id);
 					
 					// Hook: After subscription cancelled
-					do_action('warriorplus_for_wc_subscription_cancelled', $subscription, $order, $transaction_id, $post_data);
+					do_action('warriorplus_for_wc_subscription_cancelled', $subscription, $order, $transaction_id, $post_data, $variation_id);
 				}
 				
 				// Hook: After cancel rebill processing completes
-				do_action('warriorplus_for_wc_after_cancel_rebill_processing', $order, $transaction_id, $post_data);
+				do_action('warriorplus_for_wc_after_cancel_rebill_processing', $order, $transaction_id, $post_data, $variation_id);
 				
 				return true;
 			}
 		}
 		
 		// Hook: Order not found for cancel rebill
-		do_action('warriorplus_for_wc_cancel_rebill_order_not_found', $transaction_id, $post_data);
+		do_action('warriorplus_for_wc_cancel_rebill_order_not_found', $transaction_id, $post_data, $variation_id);
 		
 		return false;
 	}
@@ -286,14 +320,15 @@ class WarriorPlus_For_WC_Order {
 	 *
 	 * @param string $transaction_id Transaction ID
 	 * @param array $post_data IPN POST data
+	 * @param string|null $variation_id Variation ID (optional)
 	 * @return bool Success status
 	 */
-	public function process_uncancel_rebill($transaction_id, $post_data) {
+	public function process_uncancel_rebill($transaction_id, $post_data, $variation_id = null) {
 		// Hook: Before uncancel rebill processing begins
-		do_action('warriorplus_for_wc_before_uncancel_rebill_processing', $transaction_id, $post_data);
+		do_action('warriorplus_for_wc_before_uncancel_rebill_processing', $transaction_id, $post_data, $variation_id);
 		
 		// Hook: Allow filtering of transaction ID
-		$transaction_id = apply_filters('warriorplus_for_wc_uncancel_rebill_transaction_id', $transaction_id, $post_data);
+		$transaction_id = apply_filters('warriorplus_for_wc_uncancel_rebill_transaction_id', $transaction_id, $post_data, $variation_id);
 		
 		// Find subscription with this transaction ID
 		if (class_exists('WC_Subscriptions_Manager')) {
@@ -307,7 +342,7 @@ class WarriorPlus_For_WC_Order {
 				$order = reset($orders);
 				
 				// Hook: Order found for uncancel rebill
-				do_action('warriorplus_for_wc_uncancel_rebill_order_found', $order, $transaction_id, $post_data);
+				do_action('warriorplus_for_wc_uncancel_rebill_order_found', $order, $transaction_id, $post_data, $variation_id);
 				
 				$subscriptions = wcs_get_subscriptions_for_order($order->get_id());
 				
@@ -315,18 +350,18 @@ class WarriorPlus_For_WC_Order {
 					$subscription->update_status('active', 'WarriorPlus subscription reactivated - Transaction: ' . $transaction_id);
 					
 					// Hook: After subscription reactivated
-					do_action('warriorplus_for_wc_subscription_reactivated', $subscription, $order, $transaction_id, $post_data);
+					do_action('warriorplus_for_wc_subscription_reactivated', $subscription, $order, $transaction_id, $post_data, $variation_id);
 				}
 				
 				// Hook: After uncancel rebill processing completes
-				do_action('warriorplus_for_wc_after_uncancel_rebill_processing', $order, $transaction_id, $post_data);
+				do_action('warriorplus_for_wc_after_uncancel_rebill_processing', $order, $transaction_id, $post_data, $variation_id);
 				
 				return true;
 			}
 		}
 		
 		// Hook: Order not found for uncancel rebill
-		do_action('warriorplus_for_wc_uncancel_rebill_order_not_found', $transaction_id, $post_data);
+		do_action('warriorplus_for_wc_uncancel_rebill_order_not_found', $transaction_id, $post_data, $variation_id);
 		
 		return false;
 	}
@@ -355,8 +390,9 @@ class WarriorPlus_For_WC_Order {
 	 * @param int $user_id User ID
 	 * @param array $warriorplus_data WarriorPlus data
 	 * @param array $post_data POST data
+	 * @param string|null $variation_id Variation ID (optional)
 	 */
-	public function add_warriorplus_order_note($order, $user_id, $warriorplus_data, $post_data) {
+	public function add_warriorplus_order_note($order, $user_id, $warriorplus_data, $post_data, $variation_id = null) {
 		// Prepare order note
 		$note = sprintf(
 			/* translators: 1: WarriorPlus transaction ID, 2: WarriorPlus sale amount */
@@ -365,13 +401,26 @@ class WarriorPlus_For_WC_Order {
 			isset($post_data['WP_SALE_AMOUNT']) ? sanitize_text_field(wp_unslash($post_data['WP_SALE_AMOUNT'])) : 'N/A'
 		);
 		
+		// Add variation information to note if present
+		if ($variation_id) {
+			$variation = wc_get_product($variation_id);
+			if ($variation) {
+				$note .= sprintf(
+					/* translators: 1: Variation ID, 2: Variation name */
+					__(' - Variation: %1$s (%2$s)', 'warriorplus-for-wc'),
+					$variation_id,
+					$variation->get_name()
+				);
+			}
+		}
+		
 		// Hook: Allow filtering of order note
-		$note = apply_filters('warriorplus_for_wc_order_note', $note, $order, $user_id, $warriorplus_data, $post_data);
+		$note = apply_filters('warriorplus_for_wc_order_note', $note, $order, $user_id, $warriorplus_data, $post_data, $variation_id);
 		
 		// Add order note
 		$order->add_order_note($note);
 		
 		// Hook: After order note added
-		do_action('warriorplus_for_wc_after_order_note_added', $order, $note, $user_id, $warriorplus_data, $post_data);
+		do_action('warriorplus_for_wc_after_order_note_added', $order, $note, $user_id, $warriorplus_data, $post_data, $variation_id);
 	}
 } 
