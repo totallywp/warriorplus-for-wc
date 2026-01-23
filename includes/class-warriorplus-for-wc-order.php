@@ -47,6 +47,17 @@ class WarriorPlus_For_WC_Order {
 	 * @return WC_Order|false Order object or false on failure
 	 */
 	public function process_sale($wc_product_id, $post_data, $variation_id = null) {
+		// Idempotency check: Prevent duplicate orders from IPN retries
+		$wp_txnid = isset($post_data['WP_TXNID']) ? sanitize_text_field(wp_unslash($post_data['WP_TXNID'])) : '';
+		if (!empty($wp_txnid)) {
+			$existing_order = $this->get_order_by_transaction_id($wp_txnid);
+			if ($existing_order) {
+				// Order already exists for this transaction - return existing order
+				do_action('warriorplus_for_wc_duplicate_ipn_detected', $existing_order, $wp_txnid, $post_data, $variation_id);
+				return $existing_order;
+			}
+		}
+
 		// Hook: Before sale processing begins
 		do_action('warriorplus_for_wc_before_sale_processing', $wc_product_id, $post_data, $variation_id);
 		
@@ -90,6 +101,7 @@ class WarriorPlus_For_WC_Order {
 		
 		if ($variation_id) {
 			// Validate variation belongs to the parent product
+			$variation_id = absint($variation_id);
 			$variation = wc_get_product($variation_id);
 			if ($variation && $variation->get_parent_id() == $wc_product_id) {
 				$product_for_order = $variation;
@@ -383,6 +395,22 @@ class WarriorPlus_For_WC_Order {
 		do_action('warriorplus_for_wc_after_new_order_notifications', $order_id);
 	}
 	
+	/**
+	 * Get order by WarriorPlus transaction ID
+	 *
+	 * @param string $transaction_id WarriorPlus transaction ID
+	 * @return WC_Order|false Order object or false if not found
+	 */
+	private function get_order_by_transaction_id($transaction_id) {
+		$orders = wc_get_orders(array(
+			'meta_key' => '_warriorplus_txn_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+			'meta_value' => $transaction_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
+			'limit' => 1
+		));
+
+		return !empty($orders) ? reset($orders) : false;
+	}
+
 	/**
 	 * Add WarriorPlus order note
 	 *
