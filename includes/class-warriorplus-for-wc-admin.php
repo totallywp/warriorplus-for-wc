@@ -398,7 +398,10 @@ class WarriorPlus_For_WC_Admin {
 	public function render_user_profile_fields($user) {
 		$referred = get_user_meta($user->ID, '_warriorplus_referred', true);
 		$checked_attr = checked($referred, '1', false);
-		
+
+		// Add nonce field for CSRF protection
+		wp_nonce_field('warriorplus_save_user_profile_' . $user->ID, 'warriorplus_user_profile_nonce');
+
 		echo '<h2>' . esc_html__('WarriorPlus', 'warriorplus-for-wc') . '</h2>';
 		echo '<table class="form-table">';
 		echo '<tr>';
@@ -420,11 +423,17 @@ class WarriorPlus_For_WC_Admin {
 	 * @param int $user_id User ID
 	 */
 	public function save_user_profile_fields($user_id) {
+		// Verify nonce for CSRF protection
+		if (!isset($_POST['warriorplus_user_profile_nonce']) ||
+			!wp_verify_nonce(sanitize_text_field(wp_unslash($_POST['warriorplus_user_profile_nonce'])), 'warriorplus_save_user_profile_' . $user_id)) {
+			return false;
+		}
+
 		if (!current_user_can('edit_user', $user_id)) {
 			return false;
 		}
-		
-		$referred = isset($_POST['warriorplus_referred']) ? '1' : '0'; // phpcs:ignore WordPress.Security.NonceVerification.Missing
+
+		$referred = isset($_POST['warriorplus_referred']) ? '1' : '0';
 		update_user_meta($user_id, '_warriorplus_referred', $referred);
 	}
 } 

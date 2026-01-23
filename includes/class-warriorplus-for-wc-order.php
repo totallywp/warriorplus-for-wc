@@ -145,12 +145,33 @@ class WarriorPlus_For_WC_Order {
 		));
 		
 		$order->add_product($product_for_order, 1);
-		
-		// Set order amount from WarriorPlus
+
+		// Set order amount from WarriorPlus with validation
 		if (isset($post_data['WP_SALE_AMOUNT']) && !empty($post_data['WP_SALE_AMOUNT'])) {
-			$order->set_total(floatval($post_data['WP_SALE_AMOUNT']));
+			$sale_amount = floatval($post_data['WP_SALE_AMOUNT']);
+			$product_price = floatval($product_for_order->get_price());
+
+			// Validate the sale amount is positive
+			if ($sale_amount <= 0) {
+				do_action('warriorplus_for_wc_invalid_sale_amount', $sale_amount, $product_price, $order, $post_data, $variation_id);
+				// Use product price as fallback for invalid amounts
+				$sale_amount = $product_price;
+			}
+
+			// Check for significant price discrepancy (more than 50% difference)
+			// This allows for discounts, fees, and currency variations while catching obvious errors
+			$tolerance = apply_filters('warriorplus_for_wc_price_tolerance', 0.50);
+			if ($product_price > 0) {
+				$price_ratio = $sale_amount / $product_price;
+				if ($price_ratio < (1 - $tolerance) || $price_ratio > (1 + $tolerance)) {
+					// Log the discrepancy for review but still process the order
+					do_action('warriorplus_for_wc_price_mismatch', $sale_amount, $product_price, $order, $post_data, $variation_id);
+				}
+			}
+
+			$order->set_total($sale_amount);
 		}
-		
+
 		$order->calculate_totals();
 		$order->set_payment_method('warriorplus');
 		$order->set_payment_method_title('WarriorPlus');
@@ -195,12 +216,28 @@ class WarriorPlus_For_WC_Order {
 		$affiliate_key = warriorplus_for_wc()->settings->get_affiliate_key();
 		if (isset($post_data[$affiliate_key]) && !empty($post_data[$affiliate_key])) {
 			$affiliate_id = sanitize_text_field(wp_unslash($post_data[$affiliate_key]));
-			// Hook: Allow filtering of affiliate ID
-			$affiliate_id = apply_filters('warriorplus_for_wc_affiliate_id', $affiliate_id, $order, $post_data, $variation_id);
-			$order->update_meta_data('_warriorplus_affiliate_id', $affiliate_id);
-			
-			// Hook: After affiliate data is stored
-			do_action('warriorplus_for_wc_affiliate_data_stored', $affiliate_id, $order, $post_data, $variation_id);
+
+			// Validate affiliate ID format (alphanumeric, underscores, hyphens, max 100 chars)
+			$max_length = apply_filters('warriorplus_for_wc_affiliate_id_max_length', 100);
+			if (strlen($affiliate_id) > $max_length) {
+				$affiliate_id = substr($affiliate_id, 0, $max_length);
+				do_action('warriorplus_for_wc_affiliate_id_truncated', $affiliate_id, $order, $post_data, $variation_id);
+			}
+
+			// Validate format - only allow safe characters
+			if (!preg_match('/^[a-zA-Z0-9_\-\.]+$/', $affiliate_id)) {
+				do_action('warriorplus_for_wc_invalid_affiliate_id_format', $affiliate_id, $order, $post_data, $variation_id);
+				$affiliate_id = ''; // Reject invalid format
+			}
+
+			if (!empty($affiliate_id)) {
+				// Hook: Allow filtering of affiliate ID
+				$affiliate_id = apply_filters('warriorplus_for_wc_affiliate_id', $affiliate_id, $order, $post_data, $variation_id);
+				$order->update_meta_data('_warriorplus_affiliate_id', $affiliate_id);
+
+				// Hook: After affiliate data is stored
+				do_action('warriorplus_for_wc_affiliate_data_stored', $affiliate_id, $order, $post_data, $variation_id);
+			}
 		}
 		
 		$order->save();
@@ -250,12 +287,37 @@ class WarriorPlus_For_WC_Order {
 		
 		// Hook: Order found for refund
 		do_action('warriorplus_for_wc_refund_order_found', $order, $transaction_id, $post_data, $variation_id);
-		
-		// Process refund
-		$refund_amount = isset($post_data['WP_SALE_AMOUNT']) ? sanitize_text_field(wp_unslash($post_data['WP_SALE_AMOUNT'])) : $order->get_total();
-		
+
+		// Process refund - validate and sanitize the amount
+		$order_total = floatval($order->get_total());
+		$refund_amount = $order_total; // Default to full refund
+
+		if (isset($post_data['WP_SALE_AMOUNT']) && !empty($post_data['WP_SALE_AMOUNT'])) {
+			$requested_amount = floatval($post_data['WP_SALE_AMOUNT']);
+
+			// Validate refund amount is positive and doesn't exceed order total
+			if ($requested_amount <= 0) {
+				do_action('warriorplus_for_wc_invalid_refund_amount', $requested_amount, $order, $post_data, $variation_id);
+				return false;
+			}
+
+			if ($requested_amount > $order_total) {
+				// Log the discrepancy but cap the refund at order total
+				do_action('warriorplus_for_wc_refund_amount_exceeds_total', $requested_amount, $order_total, $order, $post_data, $variation_id);
+				$refund_amount = $order_total;
+			} else {
+				$refund_amount = $requested_amount;
+			}
+		}
+
 		// Hook: Allow filtering of refund amount
 		$refund_amount = apply_filters('warriorplus_for_wc_refund_amount', $refund_amount, $order, $post_data, $variation_id);
+
+		// Final validation after filter
+		if ($refund_amount <= 0 || $refund_amount > $order_total) {
+			do_action('warriorplus_for_wc_refund_amount_invalid_after_filter', $refund_amount, $order_total, $order);
+			return false;
+		}
 		
 		$refund = wc_create_refund(array(
 			'order_id' => $order_id,

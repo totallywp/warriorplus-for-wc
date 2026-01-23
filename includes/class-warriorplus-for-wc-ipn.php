@@ -39,7 +39,22 @@ class WarriorPlus_For_WC_IPN {
 	}
 	
 	/**
+	 * Sensitive keys that should be redacted from logs
+	 *
+	 * @var array
+	 */
+	private $sensitive_keys = array(
+		'WP_BUYER_EMAIL',
+		'WP_BUYER_NAME',
+		'WP_BUYER_ADDRESS1',
+		'WP_BUYER_ADDRESS2',
+		'WP_SECURITYKEY',
+		'post_data'
+	);
+
+	/**
 	 * Log debug information when WP_DEBUG is true
+	 * Automatically redacts sensitive PII data
 	 *
 	 * @param string $message Message to log
 	 * @param mixed $data Optional data to include in log
@@ -47,13 +62,97 @@ class WarriorPlus_For_WC_IPN {
 	private function log_debug($message, $data = null) {
 		if (defined('WP_DEBUG') && WP_DEBUG) {
 			$log_message = '[WarriorPlus IPN] ' . $message;
-			
+
 			if ($data !== null) {
-				$log_message .= ': ' . print_r($data, true);
+				$safe_data = $this->redact_sensitive_data($data);
+				$log_message .= ': ' . print_r($safe_data, true);
 			}
-			
+
 			error_log($log_message);
 		}
+	}
+
+	/**
+	 * Redact sensitive data from arrays before logging
+	 *
+	 * @param mixed $data Data to redact
+	 * @return mixed Redacted data
+	 */
+	private function redact_sensitive_data($data) {
+		if (!is_array($data)) {
+			return $data;
+		}
+
+		$redacted = array();
+		foreach ($data as $key => $value) {
+			if (in_array($key, $this->sensitive_keys, true)) {
+				$redacted[$key] = '[REDACTED]';
+			} elseif (is_array($value)) {
+				$redacted[$key] = $this->redact_sensitive_data($value);
+			} else {
+				$redacted[$key] = $value;
+			}
+		}
+
+		return $redacted;
+	}
+
+	/**
+	 * Check if the IPN request is rate limited
+	 *
+	 * @return bool True if rate limited, false otherwise
+	 */
+	private function is_rate_limited() {
+		$ip = isset($_SERVER['REMOTE_ADDR']) ? sanitize_text_field(wp_unslash($_SERVER['REMOTE_ADDR'])) : 'unknown';
+		$transient_key = 'wpwc_ipn_rate_' . md5($ip);
+		$request_count = get_transient($transient_key);
+
+		// Allow 30 requests per minute per IP
+		$max_requests = apply_filters('warriorplus_for_wc_ipn_rate_limit', 30);
+		$window_seconds = apply_filters('warriorplus_for_wc_ipn_rate_window', 60);
+
+		if ($request_count === false) {
+			set_transient($transient_key, 1, $window_seconds);
+			return false;
+		}
+
+		if ($request_count >= $max_requests) {
+			return true;
+		}
+
+		set_transient($transient_key, $request_count + 1, $window_seconds);
+		return false;
+	}
+
+	/**
+	 * Verify the IPN security key
+	 *
+	 * @return bool True if valid or no key configured, false if invalid
+	 */
+	private function verify_security_key() {
+		$stored_key = warriorplus_for_wc()->settings->get_security_key();
+
+		// If no security key is configured, allow the request (but log a warning)
+		if (empty($stored_key)) {
+			$this->log_debug('Warning: No security key configured - IPN requests are not verified');
+			return true;
+		}
+
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- IPN endpoint doesn't use nonces
+		$received_key = isset($_POST['WP_SECURITYKEY']) ? sanitize_text_field(wp_unslash($_POST['WP_SECURITYKEY'])) : '';
+
+		if (empty($received_key)) {
+			$this->log_debug('Security key verification failed - no key received');
+			return false;
+		}
+
+		// Use hash_equals for timing-safe comparison
+		if (!hash_equals($stored_key, $received_key)) {
+			$this->log_debug('Security key verification failed - key mismatch');
+			return false;
+		}
+
+		return true;
 	}
 	
 	/**
@@ -64,22 +163,35 @@ class WarriorPlus_For_WC_IPN {
 	 */
 	public function process_ipn($product_id, $variation_id = null) {
 		// phpcs:disable WordPress.Security.NonceVerification.Missing -- IPN endpoint doesn't use nonces
-		
+
+		// Check rate limiting first
+		if ($this->is_rate_limited()) {
+			$this->log_debug('IPN request rate limited');
+			do_action('warriorplus_for_wc_ipn_rate_limited', $product_id);
+			wp_die('Rate limit exceeded', 'Too Many Requests', array('response' => 429));
+		}
+
 		$this->log_debug('IPN request received', array(
 			'product_id' => $product_id,
 			'variation_id' => $variation_id,
 			'post_data' => $_POST
 		));
-		
+
 		// Hook: Before IPN processing begins
 		do_action('warriorplus_for_wc_before_ipn_processing', $product_id, $_POST, $variation_id);
-		
-		// Verify the request is from WarriorPlus by checking for required fields
+
+		// Verify security key (Critical security check)
+		if (!$this->verify_security_key()) {
+			do_action('warriorplus_for_wc_ipn_security_key_failed', $product_id, $_POST, $variation_id);
+			wp_die('Forbidden', 'Forbidden', array('response' => 403));
+		}
+
+		// Verify the request has required fields
 		if (!isset($_POST['WP_TXNID'])) {
 			$this->log_debug('IPN verification failed - missing transaction ID');
 			// Hook: IPN verification failed - missing transaction ID
 			do_action('warriorplus_for_wc_ipn_verification_failed', $product_id, $_POST, $variation_id);
-			wp_die('Access denied', 'Access denied', array('response' => 403));
+			wp_die('Bad Request', 'Bad Request', array('response' => 400));
 		}
 		
 		// Get WooCommerce product ID from WarriorPlus item number
@@ -95,7 +207,7 @@ class WarriorPlus_For_WC_IPN {
 			$this->log_debug('Invalid product', $wp_item_number);
 			// Hook: Invalid product
 			do_action('warriorplus_for_wc_invalid_product', $wp_item_number, $_POST, $variation_id);
-			wp_die('Invalid product', 'Invalid product', array('response' => 400));
+			wp_die('Bad Request', 'Bad Request', array('response' => 400));
 		}
 		
 		// Process transaction based on type
@@ -131,7 +243,7 @@ class WarriorPlus_For_WC_IPN {
 				$this->log_debug('Unknown transaction type', $transaction_type);
 				// Hook: Unknown transaction type
 				do_action('warriorplus_for_wc_unknown_transaction_type', $transaction_type, $wc_product_id, $_POST, $variation_id);
-				wp_die('Unknown transaction type', 'Unknown transaction type', array('response' => 400));
+				wp_die('Bad Request', 'Bad Request', array('response' => 400));
 		}
 		
 		// Hook: After IPN processing completes
@@ -162,7 +274,7 @@ class WarriorPlus_For_WC_IPN {
 		
 		if (!$result) {
 			$this->log_debug('Sale processing failed');
-			wp_die('Sale processing failed', 'Sale processing failed', array('response' => 500));
+			wp_die('Processing failed', 'Error', array('response' => 500));
 		}
 		
 		$this->log_debug('Sale processed successfully');
@@ -191,7 +303,7 @@ class WarriorPlus_For_WC_IPN {
 		
 		if (!$result) {
 			$this->log_debug('Refund processing failed');
-			wp_die('Refund processing failed', 'Refund processing failed', array('response' => 500));
+			wp_die('Processing failed', 'Error', array('response' => 500));
 		}
 		
 		$this->log_debug('Refund processed successfully');
@@ -220,7 +332,7 @@ class WarriorPlus_For_WC_IPN {
 		
 		if (!$result) {
 			$this->log_debug('Cancel rebill processing failed');
-			wp_die('Cancel rebill processing failed', 'Cancel rebill processing failed', array('response' => 500));
+			wp_die('Processing failed', 'Error', array('response' => 500));
 		}
 		
 		$this->log_debug('Cancel rebill processed successfully');
@@ -249,7 +361,7 @@ class WarriorPlus_For_WC_IPN {
 		
 		if (!$result) {
 			$this->log_debug('Uncancel rebill processing failed');
-			wp_die('Uncancel rebill processing failed', 'Uncancel rebill processing failed', array('response' => 500));
+			wp_die('Processing failed', 'Error', array('response' => 500));
 		}
 		
 		$this->log_debug('Uncancel rebill processed successfully');
