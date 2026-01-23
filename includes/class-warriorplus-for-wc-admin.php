@@ -42,6 +42,12 @@ class WarriorPlus_For_WC_Admin {
 		
 		// Add admin notices
 		add_action('admin_notices', array($this, 'display_admin_notices'));
+		
+		// Add WarriorPlus user profile field (display and save)
+		add_action('show_user_profile', array($this, 'render_user_profile_fields'));
+		add_action('edit_user_profile', array($this, 'render_user_profile_fields'));
+		add_action('personal_options_update', array($this, 'save_user_profile_fields'));
+		add_action('edit_user_profile_update', array($this, 'save_user_profile_fields'));
 	}
 	
 	/**
@@ -382,5 +388,43 @@ class WarriorPlus_For_WC_Admin {
 		
 		// Hook: After admin notices display
 		do_action('warriorplus_for_wc_after_admin_notices');
+	}
+
+	/**
+	 * Render WarriorPlus fields on user profile
+	 *
+	 * @param WP_User $user User object
+	 */
+	public function render_user_profile_fields($user) {
+		$referred = get_user_meta($user->ID, '_warriorplus_referred', true);
+		$checked_attr = checked($referred, '1', false);
+		
+		echo '<h2>' . esc_html__('WarriorPlus', 'warriorplus-for-wc') . '</h2>';
+		echo '<table class="form-table">';
+		echo '<tr>';
+		echo '<th><label for="warriorplus_referred">' . esc_html__('Referred via WarriorPlus', 'warriorplus-for-wc') . '</label></th>';
+		echo '<td>';
+		echo '<label for="warriorplus_referred">';
+		echo '<input name="warriorplus_referred" type="checkbox" id="warriorplus_referred" value="1" ' . $checked_attr . ' /> ';
+		echo esc_html__('Mark this user as referred/created via WarriorPlus', 'warriorplus-for-wc');
+		echo '</label>';
+		echo '<p class="description">' . esc_html__('Used for identifying users that came from WarriorPlus transactions.', 'warriorplus-for-wc') . '</p>';
+		echo '</td>';
+		echo '</tr>';
+		echo '</table>';
+	}
+
+	/**
+	 * Save WarriorPlus fields from user profile
+	 *
+	 * @param int $user_id User ID
+	 */
+	public function save_user_profile_fields($user_id) {
+		if (!current_user_can('edit_user', $user_id)) {
+			return false;
+		}
+		
+		$referred = isset($_POST['warriorplus_referred']) ? '1' : '0'; // phpcs:ignore WordPress.Security.NonceVerification.Missing
+		update_user_meta($user_id, '_warriorplus_referred', $referred);
 	}
 } 

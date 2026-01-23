@@ -73,6 +73,9 @@ class WarriorPlus_For_WC_User {
 		
 		// Hook: After user created but before user data update
 		do_action('warriorplus_for_wc_user_created', $user_id, $username, $email, $first_name, $last_name);
+
+		// Mark user as referred/created via WarriorPlus
+		update_user_meta($user_id, '_warriorplus_referred', '1');
 		
 		// Prepare user data for update
 		$user_data = array(
