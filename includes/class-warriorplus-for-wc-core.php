@@ -137,10 +137,9 @@ class WarriorPlus_For_WC_Core {
 	 * Add endpoints for IPN
 	 */
 	public function add_endpoints() {
-		// Support both product-only and product-with-variation URLs
-		add_rewrite_rule('^warriorplus-ipn/([^/]*)/([^/]*)/?', 'index.php?warriorplus-ipn=$matches[1]&warriorplus-variation=$matches[2]', 'top');
-		add_rewrite_rule('^warriorplus-ipn/([^/]*)/?', 'index.php?warriorplus-ipn=$matches[1]', 'top');
-		flush_rewrite_rules();
+		// Use centralized rewrite rules function (defined in main plugin file)
+		// flush_rewrite_rules() is called on plugin activation only
+		warriorplus_for_wc_register_rewrite_rules();
 	}
 	
 	/**
@@ -162,8 +161,17 @@ class WarriorPlus_For_WC_Core {
 	 */
 	public function parse_request($wp) {
 		if (array_key_exists('warriorplus-ipn', $wp->query_vars)) {
-			$product_id = $wp->query_vars['warriorplus-ipn'];
-			$variation_id = isset($wp->query_vars['warriorplus-variation']) ? $wp->query_vars['warriorplus-variation'] : null;
+			$product_id = absint($wp->query_vars['warriorplus-ipn']);
+
+			// Validate product_id is a positive integer
+			if ($product_id < 1) {
+				wp_die('Invalid product ID', 'Invalid product ID', array('response' => 400));
+			}
+
+			$variation_id = isset($wp->query_vars['warriorplus-variation']) ? absint($wp->query_vars['warriorplus-variation']) : null;
+			// Ensure variation_id is null if it was 0 (invalid)
+			$variation_id = $variation_id > 0 ? $variation_id : null;
+
 			$this->ipn->process_ipn($product_id, $variation_id);
 			exit;
 		}

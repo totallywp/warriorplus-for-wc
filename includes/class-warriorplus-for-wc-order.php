@@ -47,6 +47,22 @@ class WarriorPlus_For_WC_Order {
 	 * @return WC_Order|false Order object or false on failure
 	 */
 	public function process_sale($wc_product_id, $post_data, $variation_id = null) {
+		// Extract and sanitize transaction ID once for reuse throughout the method
+		$wp_txnid = isset($post_data['WP_TXNID']) ? sanitize_text_field(wp_unslash($post_data['WP_TXNID'])) : '';
+
+		// Idempotency check: Prevent duplicate orders from IPN retries
+		// Note: Empty transaction IDs cannot be deduplicated - WarriorPlus should always send WP_TXNID
+		// Note: This check-then-create pattern has a theoretical race condition under extreme concurrency.
+		// For most use cases this is acceptable; high-volume scenarios should use async processing with locks.
+		if (!empty($wp_txnid)) {
+			$existing_order = $this->get_order_by_transaction_id($wp_txnid);
+			if ($existing_order) {
+				// Order already exists for this transaction - return existing order
+				do_action('warriorplus_for_wc_duplicate_ipn_detected', $existing_order, $wp_txnid, $post_data, $variation_id);
+				return $existing_order;
+			}
+		}
+
 		// Hook: Before sale processing begins
 		do_action('warriorplus_for_wc_before_sale_processing', $wc_product_id, $post_data, $variation_id);
 		
@@ -90,6 +106,7 @@ class WarriorPlus_For_WC_Order {
 		
 		if ($variation_id) {
 			// Validate variation belongs to the parent product
+			// Note: $variation_id is already validated as positive int by parse_request()
 			$variation = wc_get_product($variation_id);
 			if ($variation && $variation->get_parent_id() == $wc_product_id) {
 				$product_for_order = $variation;
@@ -170,9 +187,8 @@ class WarriorPlus_For_WC_Order {
 		// Hook: Allow filtering of WarriorPlus data before storing
 		$wp_data = apply_filters('warriorplus_for_wc_sale_warriorplus_data', $wp_data, $order, $post_data, $variation_id);
 		
-		// Store WarriorPlus data and transaction ID
+		// Store WarriorPlus data and transaction ID (reusing $wp_txnid from start of method)
 		$order->update_meta_data('_warriorplus_data', $wp_data);
-		$wp_txnid = isset($post_data['WP_TXNID']) ? sanitize_text_field(wp_unslash($post_data['WP_TXNID'])) : '';
 		$order->update_meta_data('_warriorplus_txn_id', $wp_txnid);
 		
 		// Add affiliate information if present
@@ -220,21 +236,16 @@ class WarriorPlus_For_WC_Order {
 		
 		// Hook: Allow filtering of transaction ID
 		$transaction_id = apply_filters('warriorplus_for_wc_refund_transaction_id', $transaction_id, $post_data, $variation_id);
-		
+
 		// Find order with this transaction ID
-		$orders = wc_get_orders(array(
-			'meta_key' => '_warriorplus_txn_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
-			'meta_value' => $transaction_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
-			'limit' => 1
-		));
-		
-		if (empty($orders)) {
+		$order = $this->get_order_by_transaction_id($transaction_id);
+
+		if (!$order) {
 			// Hook: Order not found for refund
 			do_action('warriorplus_for_wc_refund_order_not_found', $transaction_id, $post_data, $variation_id);
 			return false;
 		}
-		
-		$order = reset($orders);
+
 		$order_id = $order->get_id();
 		
 		// Hook: Order found for refund
@@ -281,15 +292,9 @@ class WarriorPlus_For_WC_Order {
 		// Find subscription with this transaction ID
 		// Note: This assumes you're using WooCommerce Subscriptions
 		if (class_exists('WC_Subscriptions_Manager')) {
-			$orders = wc_get_orders(array(
-				'meta_key' => '_warriorplus_txn_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
-				'meta_value' => $transaction_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
-				'limit' => 1
-			));
-			
-			if (!empty($orders)) {
-				$order = reset($orders);
-				
+			$order = $this->get_order_by_transaction_id($transaction_id);
+
+			if ($order) {
 				// Hook: Order found for cancel rebill
 				do_action('warriorplus_for_wc_cancel_rebill_order_found', $order, $transaction_id, $post_data, $variation_id);
 				
@@ -332,15 +337,9 @@ class WarriorPlus_For_WC_Order {
 		
 		// Find subscription with this transaction ID
 		if (class_exists('WC_Subscriptions_Manager')) {
-			$orders = wc_get_orders(array(
-				'meta_key' => '_warriorplus_txn_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
-				'meta_value' => $transaction_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
-				'limit' => 1
-			));
-			
-			if (!empty($orders)) {
-				$order = reset($orders);
-				
+			$order = $this->get_order_by_transaction_id($transaction_id);
+
+			if ($order) {
 				// Hook: Order found for uncancel rebill
 				do_action('warriorplus_for_wc_uncancel_rebill_order_found', $order, $transaction_id, $post_data, $variation_id);
 				
@@ -383,6 +382,22 @@ class WarriorPlus_For_WC_Order {
 		do_action('warriorplus_for_wc_after_new_order_notifications', $order_id);
 	}
 	
+	/**
+	 * Get order by WarriorPlus transaction ID
+	 *
+	 * @param string $transaction_id WarriorPlus transaction ID
+	 * @return WC_Order|false Order object or false if not found
+	 */
+	private function get_order_by_transaction_id($transaction_id) {
+		$orders = wc_get_orders(array(
+			'meta_key' => '_warriorplus_txn_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+			'meta_value' => $transaction_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
+			'limit' => 1
+		));
+
+		return !empty($orders) ? reset($orders) : false;
+	}
+
 	/**
 	 * Add WarriorPlus order note
 	 *

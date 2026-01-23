@@ -26,23 +26,60 @@ add_action('before_woocommerce_init', function() {
 });
 
 // Plugin activation hook
-register_activation_hook(__FILE__, 'warriorplus_for_wc_activation_check');
+register_activation_hook(__FILE__, 'warriorplus_for_wc_activate');
 
 /**
- * Check if WooCommerce is active during plugin activation
+ * Plugin activation: Check dependencies and flush rewrite rules
  */
-function warriorplus_for_wc_activation_check() {
+function warriorplus_for_wc_activate() {
+	// Include plugin.php for is_plugin_active() function
+	if (!function_exists('is_plugin_active')) {
+		require_once ABSPATH . 'wp-admin/includes/plugin.php';
+	}
+
+	// Check if WooCommerce is active
 	if (!is_plugin_active('woocommerce/woocommerce.php') && !is_plugin_active_for_network('woocommerce/woocommerce.php')) {
-		// Deactivate the plugin
 		deactivate_plugins(plugin_basename(__FILE__));
-		
-		// Display error message
 		wp_die(
 			esc_html__('WarriorPlus for WC requires WooCommerce to be installed and active.', 'warriorplus-for-wc'),
 			esc_html__('Plugin Activation Error', 'warriorplus-for-wc'),
 			array('back_link' => true)
 		);
 	}
+
+	// Register rewrite rules and flush (only on activation)
+	warriorplus_for_wc_register_rewrite_rules();
+	flush_rewrite_rules();
+}
+
+/**
+ * Register rewrite rules for IPN endpoint
+ * Centralized to avoid duplication between activation and init hooks
+ */
+function warriorplus_for_wc_register_rewrite_rules() {
+	add_rewrite_rule('^warriorplus-ipn/([^/]*)/([^/]*)/?', 'index.php?warriorplus-ipn=$matches[1]&warriorplus-variation=$matches[2]', 'top');
+	add_rewrite_rule('^warriorplus-ipn/([^/]*)/?', 'index.php?warriorplus-ipn=$matches[1]', 'top');
+}
+
+// Plugin deactivation hook
+register_deactivation_hook(__FILE__, 'warriorplus_for_wc_deactivate');
+
+/**
+ * Plugin deactivation: Clean up rewrite rules
+ *
+ * We remove the init hook that registers our rules BEFORE flushing,
+ * so the flush regenerates rules without ours included.
+ */
+function warriorplus_for_wc_deactivate() {
+	// Remove the action that adds our rewrite rules so they won't be included in the flush
+	// The core class may not be loaded during deactivation, but we try anyway
+	if (class_exists('WarriorPlus_For_WC_Core')) {
+		$instance = WarriorPlus_For_WC_Core::get_instance();
+		remove_action('init', array($instance, 'add_endpoints'));
+	}
+
+	// Flush rules - since our rules aren't registered, they'll be removed
+	flush_rewrite_rules();
 }
 
 // Check if WooCommerce is active before initializing
