@@ -71,8 +71,16 @@ class WarriorPlus_For_WC_Settings {
 			'section_title' => array(
 				'name' => __('WarriorPlus Integration Settings', 'warriorplus-for-wc'),
 				'type' => 'title',
-				'desc' => __('Configure your WarriorPlus integration settings. WarriorPlus IPN notifications do not require a secret key for verification.', 'warriorplus-for-wc'),
+				'desc' => __('Configure your WarriorPlus integration settings.', 'warriorplus-for-wc'),
 				'id' => 'warriorplus_for_wc_section_title'
+			),
+			'security_key' => array(
+				'name' => __('Security Key', 'warriorplus-for-wc'),
+				'type' => 'password',
+				'desc' => __('Enter your WarriorPlus Security Key to verify IPN requests. Find this in your WarriorPlus Account → Security Key. <strong>Highly recommended for security.</strong>', 'warriorplus-for-wc'),
+				'id' => 'warriorplus_for_wc_security_key',
+				'default' => '',
+				'placeholder' => __('Enter your WarriorPlus Security Key', 'warriorplus-for-wc')
 			),
 			'send_new_account_email' => array(
 				'name' => __('Send New Account Email', 'warriorplus-for-wc'),
@@ -117,5 +125,14 @@ class WarriorPlus_For_WC_Settings {
 	 */
 	public function get_affiliate_key() {
 		return get_option('warriorplus_for_wc_affiliate_key', 'WP_AFFID');
+	}
+
+	/**
+	 * Get the security key for IPN verification
+	 *
+	 * @return string
+	 */
+	public function get_security_key() {
+		return get_option('warriorplus_for_wc_security_key', '');
 	}
 } 
