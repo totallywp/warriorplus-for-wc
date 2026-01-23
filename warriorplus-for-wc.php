@@ -32,6 +32,11 @@ register_activation_hook(__FILE__, 'warriorplus_for_wc_activate');
  * Plugin activation: Check dependencies and flush rewrite rules
  */
 function warriorplus_for_wc_activate() {
+	// Include plugin.php for is_plugin_active() function
+	if (!function_exists('is_plugin_active')) {
+		require_once ABSPATH . 'wp-admin/includes/plugin.php';
+	}
+
 	// Check if WooCommerce is active
 	if (!is_plugin_active('woocommerce/woocommerce.php') && !is_plugin_active_for_network('woocommerce/woocommerce.php')) {
 		deactivate_plugins(plugin_basename(__FILE__));
@@ -43,9 +48,17 @@ function warriorplus_for_wc_activate() {
 	}
 
 	// Register rewrite rules and flush (only on activation)
+	warriorplus_for_wc_register_rewrite_rules();
+	flush_rewrite_rules();
+}
+
+/**
+ * Register rewrite rules for IPN endpoint
+ * Centralized to avoid duplication between activation and init hooks
+ */
+function warriorplus_for_wc_register_rewrite_rules() {
 	add_rewrite_rule('^warriorplus-ipn/([^/]*)/([^/]*)/?', 'index.php?warriorplus-ipn=$matches[1]&warriorplus-variation=$matches[2]', 'top');
 	add_rewrite_rule('^warriorplus-ipn/([^/]*)/?', 'index.php?warriorplus-ipn=$matches[1]', 'top');
-	flush_rewrite_rules();
 }
 
 // Plugin deactivation hook

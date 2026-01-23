@@ -47,8 +47,11 @@ class WarriorPlus_For_WC_Order {
 	 * @return WC_Order|false Order object or false on failure
 	 */
 	public function process_sale($wc_product_id, $post_data, $variation_id = null) {
-		// Idempotency check: Prevent duplicate orders from IPN retries
+		// Extract and sanitize transaction ID once for reuse throughout the method
 		$wp_txnid = isset($post_data['WP_TXNID']) ? sanitize_text_field(wp_unslash($post_data['WP_TXNID'])) : '';
+
+		// Idempotency check: Prevent duplicate orders from IPN retries
+		// Note: Empty transaction IDs cannot be deduplicated - WarriorPlus should always send WP_TXNID
 		if (!empty($wp_txnid)) {
 			$existing_order = $this->get_order_by_transaction_id($wp_txnid);
 			if ($existing_order) {
@@ -101,7 +104,7 @@ class WarriorPlus_For_WC_Order {
 		
 		if ($variation_id) {
 			// Validate variation belongs to the parent product
-			$variation_id = absint($variation_id);
+			// Note: $variation_id is already validated as positive int by parse_request()
 			$variation = wc_get_product($variation_id);
 			if ($variation && $variation->get_parent_id() == $wc_product_id) {
 				$product_for_order = $variation;
@@ -182,9 +185,8 @@ class WarriorPlus_For_WC_Order {
 		// Hook: Allow filtering of WarriorPlus data before storing
 		$wp_data = apply_filters('warriorplus_for_wc_sale_warriorplus_data', $wp_data, $order, $post_data, $variation_id);
 		
-		// Store WarriorPlus data and transaction ID
+		// Store WarriorPlus data and transaction ID (reusing $wp_txnid from start of method)
 		$order->update_meta_data('_warriorplus_data', $wp_data);
-		$wp_txnid = isset($post_data['WP_TXNID']) ? sanitize_text_field(wp_unslash($post_data['WP_TXNID'])) : '';
 		$order->update_meta_data('_warriorplus_txn_id', $wp_txnid);
 		
 		// Add affiliate information if present
