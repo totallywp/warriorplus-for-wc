@@ -2,12 +2,12 @@
 /**
  * Plugin Name: WarriorPlus for WC
  * Plugin URI: https://aronandsharon.com/plugins/warriorplus-for-woocommerce/
- * Description: Seamlessly integrate WarriorPlus with WooCommerce to process IPN notifications and automate order fulfillment
- * Version: 1.2.2
+ * Description: Seamlessly integrate WarriorPlus with WooCommerce to process IPN notifications and automate order fulfillment.
+ * Version: 1.2.3
  * Author: Aron & Sharon
  * Author URI: https://aronandsharon.com
- * License: Commercial - Copyright 2025 Aron & Sharon - All rights reserved
- * License URI: https://aronandsharon.com/plugins/warriorplus-for-woocommerce/
+ * License: GPL v2 or later
+ * License URI: https://www.gnu.org/licenses/gpl-2.0.html
  * Text Domain: warriorplus-for-wc
  * WC requires at least: 3.0.0
  * WC tested up to: 8.0.0
