@@ -52,6 +52,8 @@ class WarriorPlus_For_WC_Order {
 
 		// Idempotency check: Prevent duplicate orders from IPN retries
 		// Note: Empty transaction IDs cannot be deduplicated - WarriorPlus should always send WP_TXNID
+		// Note: This check-then-create pattern has a theoretical race condition under extreme concurrency.
+		// For most use cases this is acceptable; high-volume scenarios should use async processing with locks.
 		if (!empty($wp_txnid)) {
 			$existing_order = $this->get_order_by_transaction_id($wp_txnid);
 			if ($existing_order) {
@@ -234,21 +236,16 @@ class WarriorPlus_For_WC_Order {
 		
 		// Hook: Allow filtering of transaction ID
 		$transaction_id = apply_filters('warriorplus_for_wc_refund_transaction_id', $transaction_id, $post_data, $variation_id);
-		
+
 		// Find order with this transaction ID
-		$orders = wc_get_orders(array(
-			'meta_key' => '_warriorplus_txn_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
-			'meta_value' => $transaction_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
-			'limit' => 1
-		));
-		
-		if (empty($orders)) {
+		$order = $this->get_order_by_transaction_id($transaction_id);
+
+		if (!$order) {
 			// Hook: Order not found for refund
 			do_action('warriorplus_for_wc_refund_order_not_found', $transaction_id, $post_data, $variation_id);
 			return false;
 		}
-		
-		$order = reset($orders);
+
 		$order_id = $order->get_id();
 		
 		// Hook: Order found for refund
@@ -295,15 +292,9 @@ class WarriorPlus_For_WC_Order {
 		// Find subscription with this transaction ID
 		// Note: This assumes you're using WooCommerce Subscriptions
 		if (class_exists('WC_Subscriptions_Manager')) {
-			$orders = wc_get_orders(array(
-				'meta_key' => '_warriorplus_txn_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
-				'meta_value' => $transaction_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
-				'limit' => 1
-			));
-			
-			if (!empty($orders)) {
-				$order = reset($orders);
-				
+			$order = $this->get_order_by_transaction_id($transaction_id);
+
+			if ($order) {
 				// Hook: Order found for cancel rebill
 				do_action('warriorplus_for_wc_cancel_rebill_order_found', $order, $transaction_id, $post_data, $variation_id);
 				
@@ -346,15 +337,9 @@ class WarriorPlus_For_WC_Order {
 		
 		// Find subscription with this transaction ID
 		if (class_exists('WC_Subscriptions_Manager')) {
-			$orders = wc_get_orders(array(
-				'meta_key' => '_warriorplus_txn_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
-				'meta_value' => $transaction_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
-				'limit' => 1
-			));
-			
-			if (!empty($orders)) {
-				$order = reset($orders);
-				
+			$order = $this->get_order_by_transaction_id($transaction_id);
+
+			if ($order) {
 				// Hook: Order found for uncancel rebill
 				do_action('warriorplus_for_wc_uncancel_rebill_order_found', $order, $transaction_id, $post_data, $variation_id);
 				

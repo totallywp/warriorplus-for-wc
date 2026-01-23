@@ -66,8 +66,19 @@ register_deactivation_hook(__FILE__, 'warriorplus_for_wc_deactivate');
 
 /**
  * Plugin deactivation: Clean up rewrite rules
+ *
+ * We remove the init hook that registers our rules BEFORE flushing,
+ * so the flush regenerates rules without ours included.
  */
 function warriorplus_for_wc_deactivate() {
+	// Remove the action that adds our rewrite rules so they won't be included in the flush
+	// The core class may not be loaded during deactivation, but we try anyway
+	if (class_exists('WarriorPlus_For_WC_Core')) {
+		$instance = WarriorPlus_For_WC_Core::get_instance();
+		remove_action('init', array($instance, 'add_endpoints'));
+	}
+
+	// Flush rules - since our rules aren't registered, they'll be removed
 	flush_rewrite_rules();
 }
 
