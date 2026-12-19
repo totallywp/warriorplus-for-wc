@@ -1,1 +1,4 @@
 .DS_Store
+
+# Git worktrees for parallel work (AGENTS.md, "One site, one folder").
+/.worktrees/
