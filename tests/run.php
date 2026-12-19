@@ -1,0 +1,509 @@
+<?php
+/**
+ * Tests for the notification log and retry
+ *
+ * Run on the existing development site, from the plugin folder:
+ *
+ *     wp eval-file tests/run.php
+ *
+ * Uses made-up data, blocks all e-mail and HTTP requests, and removes every
+ * product, order, user and log entry it made.
+ *
+ * @package WarriorPlus_For_WC
+ */
+
+if (!defined('WP_CLI') || !WP_CLI) {
+	exit;
+}
+
+if (!function_exists('wp_get_environment_type') || !in_array(wp_get_environment_type(), array('local', 'development'), true)) {
+	WP_CLI::error('These tests make and delete orders. They only run where WP_ENVIRONMENT_TYPE is "local" or "development".');
+}
+
+// phpcs:disable -- test code
+
+class WarriorPlus_Log_Tests {
+	
+	private $run;
+	private $key = 'test-key';
+	private $plugin;
+	private $log;
+	private $product_id;
+	private $first_log_id;
+	private $users = array();
+	private $passed = 0;
+	private $failed = 0;
+	private $rate_limit = 1000;
+	private $cleaned = false;
+	private $refused;
+	
+	public function __construct() {
+		$this->run = 'T' . strtoupper(wp_generate_password(8, false));
+		$this->plugin = warriorplus_for_wc();
+		$this->log = $this->plugin->log;
+	}
+	
+	public function run() {
+		global $wpdb;
+		
+		add_filter('pre_wp_mail', '__return_true', PHP_INT_MAX);
+		add_filter('pre_http_request', function() { return new WP_Error('blocked', 'No HTTP in tests'); }, PHP_INT_MAX);
+		add_filter('pre_option_warriorplus_for_wc_security_key', function() { return $this->key; });
+		add_filter('warriorplus_for_wc_ipn_rate_limit', function() { return $this->rate_limit; });
+		add_filter('warriorplus_for_wc_lock_timeout', '__return_zero');
+		add_filter('wp_die_handler', function() { return function($message, $title, $args) { throw new RuntimeException('wp_die'); }; }, PHP_INT_MAX);
+		add_filter('wp_redirect', function() { throw new RuntimeException('redirect'); }, PHP_INT_MIN);
+		
+		$this->refused = get_option(WarriorPlus_For_WC_Log::REFUSED_OPTION);
+		$this->first_log_id = (int) $wpdb->get_var('SELECT MAX(id) FROM ' . WarriorPlus_For_WC_Log::table());
+		register_shutdown_function(array($this, 'clean_up'));
+		
+		$this->product_id = $this->make_product($this->run);
+		
+		foreach (get_class_methods($this) as $method) {
+			if (strpos($method, 'test_') === 0) {
+				WP_CLI::log(str_replace('_', ' ', substr($method, 5)));
+				$this->key = 'test-key';
+				$this->rate_limit = 1000;
+				try {
+					$this->$method();
+				} catch (Throwable $error) {
+					$this->check(false, 'unexpected ' . get_class($error) . ': ' . $error->getMessage() . ' (' . basename($error->getFile()) . ':' . $error->getLine() . ')');
+				}
+			}
+		}
+		
+		$this->clean_up();
+		
+		if ($this->failed) {
+			WP_CLI::error("{$this->failed} checks failed, {$this->passed} passed.");
+		}
+		WP_CLI::success("{$this->passed} checks passed.");
+	}
+	
+	public function clean_up() {
+		global $wpdb;
+		
+		if ($this->cleaned) {
+			return;
+		}
+		$this->cleaned = true;
+		
+		foreach ($wpdb->get_col($wpdb->prepare("SELECT ID FROM {$wpdb->users} WHERE user_email LIKE %s", strtolower($this->run) . '%@example.test')) as $user_id) {
+			foreach (wc_get_orders(array('customer_id' => $user_id, 'limit' => -1, 'type' => 'shop_order')) as $order) {
+				$order->delete(true);
+			}
+			require_once ABSPATH . 'wp-admin/includes/user.php';
+			wp_delete_user($user_id);
+		}
+		foreach (wc_get_products(array('limit' => -1, 'status' => array('publish', 'draft'), 'meta_key' => '_warriorplus_product_id', 'meta_value' => $this->run, 'meta_compare' => 'LIKE')) as $product) {
+			$product->delete(true);
+		}
+		$wpdb->query($wpdb->prepare('DELETE FROM ' . WarriorPlus_For_WC_Log::table() . ' WHERE id > %d AND (txn_id LIKE %s OR item_number LIKE %s)', $this->first_log_id, $this->run . '%', $this->run . '%'));
+		$wpdb->query("DROP TABLE IF EXISTS {$wpdb->prefix}wpwctest_warriorplus_ipn_log");
+		$ip = isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : 'unknown';
+		delete_transient('wpwc_ipn_rate_' . md5($ip));
+		$this->refused === false ? delete_option(WarriorPlus_For_WC_Log::REFUSED_OPTION) : update_option(WarriorPlus_For_WC_Log::REFUSED_OPTION, $this->refused, false);
+	}
+	
+	// ---- Tests ----
+	
+	private function txn($name) {
+		return $this->run . '-' . $name;
+	}
+	
+	public function test_successful_sale() {
+		$this->same(200, $this->send('sale', 'ok', array('WP_BUYER_NAME' => "Mary O'Made Up")), 'answers 200');
+		$entry = $this->last();
+		$orders = $this->orders('ok');
+		$this->same(1, count($orders), 'makes one order');
+		$this->same('success', $entry->status, 'is logged as a success');
+		$this->same($orders[0]->get_id(), (int) $entry->order_id, 'with its order');
+		$this->same('', (string) $entry->payload . $entry->buyer_email, 'without details of the customer');
+		$this->same('', (string) $orders[0]->get_meta('_warriorplus_unfinished'), 'order is not left marked as unfinished');
+		
+		$this->same(200, $this->send('sale', 'ok'), 'a resent sale answers 200');
+		$this->same(1, count($this->orders('ok')), 'and makes no second order');
+		$this->check(strpos($this->last()->message, 'already existed') !== false, 'and the log says so');
+	}
+	
+	public function test_failed_sale_and_retry() {
+		$this->same(400, $this->send('sale', 'retry', array('WP_ITEM_NUMBER' => $this->run . '-new', 'WP_BUYER_NAME' => "Mary O'Made Up", 'WP_AFFID' => 'aff1')), 'unknown product answers 400');
+		$entry = $this->last();
+		$this->same('failed', $entry->status, 'is logged as failed');
+		$this->check(strpos($entry->message, 'Product ID') !== false, 'with the reason');
+		$this->check(strpos($entry->payload, 'test-key') === false && strpos($entry->payload, 'SECURITY') === false, 'without the security key');
+		$this->check(strpos($entry->payload, 'WP_SOMETHING_ELSE') === false, 'without fields a retry does not need');
+		
+		$this->check(is_wp_error($this->plugin->ipn->retry($entry->id)), 'retry fails while the cause remains');
+		$this->same(0, count($this->orders('retry')), 'and makes no order');
+		
+		$this->make_product($this->run . '-new');
+		$this->same(true, $this->plugin->ipn->retry($entry->id), 'retry works once the cause is solved');
+		$entry = $this->log->get($entry->id);
+		$orders = $this->orders('retry');
+		$this->same(1, count($orders), 'and makes one order');
+		$this->same("Mary O'Made Up", $orders[0]->get_billing_first_name() . ' ' . $orders[0]->get_billing_last_name(), 'with the name, without stray slashes');
+		$this->same('aff1', $orders[0]->get_meta('_warriorplus_affiliate_id'), 'with the affiliate');
+		$this->same('success', $entry->status, 'the entry is now a success');
+		$this->same('3', (string) $entry->attempts, 'with three attempts');
+		$this->same('', (string) $entry->payload . $entry->buyer_email, 'and without details of the customer');
+		
+		$this->check(is_wp_error($this->plugin->ipn->retry($entry->id)), 'a second retry is refused');
+		$this->same(1, count($this->orders('retry')), 'and makes no second order');
+	}
+	
+	public function test_new_notification_solves_the_failed_one() {
+		$this->send('sale', 'resent', array('WP_ITEM_NUMBER' => $this->run . '-later'));
+		$old = $this->last();
+		$this->make_product($this->run . '-later');
+		$this->send('sale', 'resent', array('WP_ITEM_NUMBER' => $this->run . '-later'));
+		$old = $this->log->get($old->id);
+		$this->same('closed', $old->status, 'the failed entry is closed');
+		$this->same('', (string) $old->payload, 'and its details are removed');
+		$this->check(is_wp_error($this->plugin->ipn->retry($old->id)), 'and it cannot be retried');
+		$this->same(1, count($this->orders('resent')), 'one order in the end');
+	}
+	
+	public function test_retry_and_new_notification_at_the_same_moment() {
+		$this->send('sale', 'lock', array('WP_ITEM_NUMBER' => $this->run . '-lock'));
+		$failed = $this->last();
+		$this->make_product($this->run . '-lock');
+		
+		$other = new wpdb(DB_USER, DB_PASSWORD, DB_NAME, DB_HOST);
+		$method = new ReflectionMethod($this->log, 'lock_name');
+		if (PHP_VERSION_ID < 80100) {
+			$method->setAccessible(true);
+		}
+		$name = $method->invoke($this->log, array('WP_TXNID' => $this->txn('lock')));
+		$this->same('1', $other->get_var($other->prepare('SELECT GET_LOCK(%s, 0)', $name)), 'another request works on the transaction');
+		
+		$this->same('warriorplus_busy', $this->code($this->plugin->ipn->retry($failed->id)), 'the retry is refused');
+		$this->same('failed', $this->log->get($failed->id)->status, 'and the entry stays as it was');
+		$this->same(500, $this->send('sale', 'lock', array('WP_ITEM_NUMBER' => $this->run . '-lock')), 'a new notification answers 500');
+		$this->same('failed', $this->last()->status, 'and is logged as failed');
+		$this->same(0, count($this->orders('lock')), 'no order is made next to the other request');
+		
+		$other->get_var($other->prepare('SELECT RELEASE_LOCK(%s)', $name));
+		$this->same(true, $this->plugin->ipn->retry($failed->id), 'afterwards the retry works');
+		$this->same('1', $other->get_var($other->prepare('SELECT IS_FREE_LOCK(%s)', $name)), 'and releases the lock');
+		$this->same(1, count($this->orders('lock')), 'one order in the end');
+	}
+	
+	public function test_sale_that_stops_halfway() {
+		// After WooCommerce saved the order, before the plugin finished it
+		$crash = function() { throw new Exception('Crash for ' . $this->email()); };
+		add_action('warriorplus_for_wc_after_order_created', $crash);
+		$thrown = false;
+		try {
+			$this->send('sale', 'crash');
+		} catch (Exception $error) {
+			$thrown = true;
+		}
+		remove_action('warriorplus_for_wc_after_order_created', $crash);
+		
+		$entry = $this->last();
+		$half = $this->orders('crash');
+		$this->check($thrown, 'the error is passed on as before');
+		$this->same('failed', $entry->status, 'and logged');
+		$this->same('Crash for [email]', $entry->message, 'without the e-mail address');
+		$this->same(1, count($half), 'the unfinished order can be found');
+		$this->same($half[0]->get_id(), (int) $entry->order_id, 'and is linked in the log');
+		
+		$this->same(true, $this->plugin->ipn->retry($entry->id), 'the retry works');
+		$orders = $this->orders('crash');
+		$this->same(array($half[0]->get_id()), $this->ids($orders), 'and finishes that same order');
+		$this->same(1, count($orders[0]->get_items()), 'with one product');
+		$this->same($this->email(), $orders[0]->get_billing_email(), 'and the customer');
+		
+		// After the order was complete
+		add_action('warriorplus_for_wc_after_payment_complete', $crash);
+		try {
+			$this->send('sale', 'crash2');
+		} catch (Exception $error) {}
+		remove_action('warriorplus_for_wc_after_payment_complete', $crash);
+		$this->same(true, $this->plugin->ipn->retry($this->last()->id), 'a retry after a late error works');
+		$orders = $this->orders('crash2');
+		$this->same(1, count($orders), 'without a second order');
+		$this->same(1, count($orders[0]->get_items()), 'and leaves the complete order alone');
+	}
+	
+	public function test_refund() {
+		$this->same(500, $this->send('RFND', 'refund'), 'a refund without an order answers 500');
+		$refund = $this->last();
+		$this->same('failed', $refund->status, 'and is logged as failed');
+		
+		$this->send('sale', 'refund');
+		$this->same(true, $this->plugin->ipn->retry($refund->id), 'once the order exists the retry works');
+		$order = $this->orders('refund')[0];
+		$this->same('refunded', $order->get_status(), 'and refunds the order');
+		$refunds = count($order->get_refunds());
+		
+		$this->same(200, $this->send('RFND', 'refund'), 'a resent refund answers 200');
+		$this->same('success', $this->last()->status, 'and counts as a success');
+		$this->same($refunds, count(wc_get_order($order->get_id())->get_refunds()), 'without a second refund');
+	}
+	
+	public function test_refund_that_WooCommerce_refuses() {
+		$this->send('sale', 'norefund');
+		$refuse = function() { throw new Exception('Refused'); };
+		add_action('woocommerce_create_refund', $refuse);
+		$status = $this->send('RFND', 'norefund');
+		remove_action('woocommerce_create_refund', $refuse);
+		$this->same(200, $status, 'still answers 200, as before');
+		$this->same('failed', $this->last()->status, 'but is logged as failed');
+	}
+	
+	public function test_sale_that_was_refunded_afterwards() {
+		$this->send('sale', 'gone', array('WP_ITEM_NUMBER' => $this->run . '-gone'));
+		$sale = $this->last();
+		$this->make_product($this->run . '-gone');
+		$this->send('RFND', 'gone', array('WP_ITEM_NUMBER' => $this->run . '-gone'));
+		$this->same('warriorplus_refused', $this->code($this->plugin->ipn->retry($sale->id)), 'the sale cannot be retried');
+		$this->same(0, count($this->orders('gone')), 'and makes no order');
+	}
+	
+	public function test_cancelled_and_reactivated_subscription() {
+		$this->send('CANCEL-REBILL', 'sub');
+		$cancel = $this->last();
+		$this->same('failed', $cancel->status, 'a cancellation without an order fails');
+		$this->same('', $this->log->get_retry_refusal($cancel), 'and can be retried');
+		$this->send('UNCANCEL-REBILL', 'sub');
+		$uncancel = $this->last();
+		$this->check($this->log->get_retry_refusal($cancel) !== '', 'but not after a newer reactivation');
+		$this->same('', $this->log->get_retry_refusal($uncancel), 'which itself can be retried');
+		
+		if (class_exists('WC_Subscriptions_Manager')) {
+			$this->send('sale', 'sub');
+			$this->same(true, $this->plugin->ipn->retry($uncancel->id), 'the reactivation works once the order exists');
+			$this->same('closed', $this->log->get($cancel->id)->status, 'and closes the outdated cancellation');
+		}
+	}
+	
+	public function test_strangers() {
+		$before = $this->count_rows();
+		delete_option(WarriorPlus_For_WC_Log::REFUSED_OPTION);
+		$this->same(403, $this->send('sale', 'evil', array('WP_SECURITYKEY' => 'wrong')), 'a wrong key answers 403');
+		$this->same(403, $this->send('sale', 'evil', array('WP_SECURITYKEY' => null)), 'a missing key answers 403');
+		$this->same($before, $this->count_rows(), 'nothing is added to the log');
+		$this->check($this->log->get_last_refused() > 0, 'only the time is remembered');
+		
+		$this->rate_limit = 0;
+		$this->same(429, $this->send('sale', 'evil', array('WP_SECURITYKEY' => 'wrong')), 'too many requests answer 429');
+		$this->same($before, $this->count_rows(), 'and add nothing with a wrong key');
+		$this->same(429, $this->send('sale', 'limited'), 'also with the right key');
+		$this->same('failed', $this->last()->status, 'but that one is logged');
+		$this->same(true, $this->plugin->ipn->retry($this->last()->id), 'and can be retried');
+	}
+	
+	public function test_site_without_security_key() {
+		$this->key = '';
+		$this->send('sale', 'nokey', array('WP_ITEM_NUMBER' => $this->run . '-nokey'));
+		$entry = $this->last();
+		$this->same('0', (string) $entry->verified, 'the entry is marked as not verified');
+		$this->same('', $this->log->get_retry_refusal($entry), 'and can be retried, like the plugin accepts it');
+		$this->key = 'test-key';
+		$this->check($this->log->get_retry_refusal($entry) !== '', 'but not once a key is set');
+	}
+	
+	public function test_incomplete_notifications() {
+		$this->same(400, $this->send('sale', 'x', array('WP_TXNID' => null)), 'no transaction ID answers 400');
+		$this->check($this->log->get_retry_refusal($this->last()) !== '', 'and cannot be retried');
+		$this->same(400, $this->send('nonsense', 'type'), 'an unknown type answers 400');
+		$this->same('failed', $this->last()->status, 'and is logged');
+		$this->same(500, $this->send('sale', 'nomail', array('WP_BUYER_EMAIL' => '', 'WP_BUYER_NAME' => '')), 'a sale without an e-mail address answers 500');
+		$this->check(strpos($this->last()->message, 'account could not be created') !== false, 'with the reason in the log');
+	}
+	
+	public function test_interrupted_request() {
+		$id = $this->log->start(wp_slash($this->data('sale', 'killed')), $this->product_id);
+		$this->log->on_shutdown();
+		$this->same('failed', $this->log->get($id)->status, 'is logged as failed at the end of the request');
+	}
+	
+	public function test_screen() {
+		$this->send('sale', '<b>x', array('WP_ITEM_NUMBER' => $this->run . '"><script>alert(1)</script>', 'WP_TXNID' => $this->run . '"\'&amp;'));
+		$entry = $this->last();
+		$screen = $this->plugin->log_screen;
+		
+		$user_id = wp_insert_user(array('user_login' => $this->run . 'sub', 'user_pass' => wp_generate_password(), 'user_email' => strtolower($this->run) . '-sub@example.test', 'role' => 'customer'));
+		wp_set_current_user($user_id);
+		foreach (array('retry', 'close') as $action) {
+			$_POST = $_REQUEST = array('entry' => $entry->id, '_wpnonce' => wp_create_nonce("warriorplus_log_{$action}_{$entry->id}"));
+			$this->same('wp_die', $this->outcome(array($screen, "handle_$action")), "a customer may not $action");
+		}
+		$this->same('', $this->render($screen), 'a customer does not see the screen');
+		
+		get_user_by('id', $user_id)->set_role('shop_manager');
+		wp_set_current_user(0);
+		wp_set_current_user($user_id);
+		foreach (array('retry', 'close') as $action) {
+			$_POST = $_REQUEST = array('entry' => $entry->id, '_wpnonce' => 'wrong');
+			$this->same('wp_die', $this->outcome(array($screen, "handle_$action")), "a shop manager needs a valid nonce to $action");
+		}
+		$this->same('1', (string) $this->log->get($entry->id)->attempts, 'nothing has happened so far');
+		
+		$html = $this->render($screen);
+		$this->check(strpos($html, $this->run) !== false, 'a shop manager sees the notification');
+		$this->check(strpos($html, '<script') === false, 'and what was sent is escaped');
+		
+		$_POST = $_REQUEST = array('entry' => $entry->id, '_wpnonce' => wp_create_nonce('warriorplus_log_close_' . $entry->id));
+		$this->same('redirect', $this->outcome(array($screen, 'handle_close')), 'a shop manager may mark it as solved');
+		$entry = $this->log->get($entry->id);
+		$this->same('closed', $entry->status, 'which closes it');
+		$this->same('', (string) $entry->payload . $entry->buyer_email, 'and removes the details of the customer');
+		wp_set_current_user(0);
+		delete_transient('warriorplus_log_notice_' . $user_id);
+	}
+	
+	public function test_privacy_tools() {
+		$this->send('sale', 'privacy', array('WP_ITEM_NUMBER' => $this->run . '-p', 'WP_BUYER_EMAIL' => strtolower($this->run) . '-privacy@example.test'));
+		$entry = $this->last();
+		$email = $entry->buyer_email;
+		$export = $this->log->export_personal_data($email);
+		$this->same(1, count($export['data']), 'the export holds the failed notification');
+		$this->check(in_array('Made Up Person', array_column($export['data'][0]['data'], 'value'), true), 'with the name');
+		$result = $this->log->erase_personal_data($email);
+		$this->check($result['items_removed'] && $result['done'], 'the eraser reports it removed something');
+		$this->same(0, count($this->log->export_personal_data($email)['data']), 'and nothing is left');
+		$this->check(strpos(wp_json_encode($this->log->get($entry->id)), 'privacy@') === false, 'in the whole entry');
+	}
+	
+	public function test_table_is_made_cleaned_and_removed() {
+		global $wpdb;
+		
+		// On a table of its own, so that the real log is left alone
+		$prefix = $wpdb->prefix;
+		$wpdb->prefix = $prefix . 'wpwctest_';
+		$hide = function() { return 'none'; };
+		
+		try {
+			add_filter('pre_option_' . WarriorPlus_For_WC_Log::DB_VERSION_OPTION, $hide);
+			$this->log->install();
+			remove_filter('pre_option_' . WarriorPlus_For_WC_Log::DB_VERSION_OPTION, $hide);
+			$table = WarriorPlus_For_WC_Log::table();
+			$this->same($table, $wpdb->get_var("SHOW TABLES LIKE '$table'"), 'an update makes the table without reactivation');
+			$this->check((bool) wp_next_scheduled(WarriorPlus_For_WC_Log::CLEANUP_HOOK), 'and plans the clean-up');
+			
+			$old = $this->log->start(array('WP_TXNID' => 'old'), 1);
+			$new = $this->log->start(array('WP_TXNID' => 'new'), 1);
+			$dead = $this->log->start(array('WP_TXNID' => 'dead'), 1);
+			$this->log->fail($new, 'x');
+			$wpdb->update($table, array('received_at' => gmdate('Y-m-d H:i:s', time() - 91 * DAY_IN_SECONDS)), array('id' => $old));
+			$wpdb->update($table, array('updated_at' => gmdate('Y-m-d H:i:s', time() - HOUR_IN_SECONDS)), array('id' => $dead));
+			$this->same(2, $this->log->count_failed(), 'a request that was killed counts as failed');
+			$this->log->cleanup();
+			$this->same(null, $this->log->get($old), 'entries older than 90 days are deleted');
+			$this->check((bool) $this->log->get($new), 'newer ones are kept');
+			$this->same('failed', $this->log->get($dead)->status, 'the killed one is marked as failed');
+			
+			$this->key = '';
+			for ($i = 0; $i < WarriorPlus_For_WC_Log::MAX_UNVERIFIED + 5; $i++) {
+				$this->log->start(array('WP_TXNID' => 'flood'), 1);
+			}
+			$this->same((string) WarriorPlus_For_WC_Log::MAX_UNVERIFIED, $wpdb->get_var("SELECT COUNT(*) FROM $table WHERE verified = 0"), 'without a key the log cannot grow without limit');
+			$this->check((bool) $this->log->get($new), 'and verified entries stay');
+			$this->log->succeed($this->log->start(array('WP_TXNID' => 'done'), 1), '', 0);
+			
+			WarriorPlus_For_WC_Log::uninstall();
+			$this->same(null, $wpdb->get_var("SHOW TABLES LIKE '$table'"), 'uninstalling removes the table');
+			$this->same(false, get_option(WarriorPlus_For_WC_Log::DB_VERSION_OPTION), 'and the option');
+			$this->same(false, wp_next_scheduled(WarriorPlus_For_WC_Log::CLEANUP_HOOK), 'and the planned clean-up');
+		} finally {
+			$wpdb->prefix = $prefix;
+			$this->log->install();
+		}
+		$this->check($this->log->is_installed(), 'the real log works again');
+	}
+	
+	public function test_missing_table_does_not_stop_a_sale() {
+		add_filter('pre_option_' . WarriorPlus_For_WC_Log::DB_VERSION_OPTION, '__return_zero');
+		$this->same(200, $this->send('sale', 'nolog'), 'answers 200');
+		remove_filter('pre_option_' . WarriorPlus_For_WC_Log::DB_VERSION_OPTION, '__return_zero');
+		$this->same(1, count($this->orders('nolog')), 'and makes the order');
+	}
+	
+	// ---- Helpers ----
+	
+	private function email() {
+		return strtolower($this->run) . '-buyer@example.test';
+	}
+	
+	private function data($type, $txn, $changes = array()) {
+		return array_filter(array_merge(array(
+			'WP_SECURITYKEY' => 'test-key',
+			'WP_ACTION' => $type,
+			'WP_TXNID' => $this->txn($txn),
+			'WP_ITEM_NUMBER' => $this->run,
+			'WP_SALE_AMOUNT' => '10.00',
+			'WP_BUYER_NAME' => 'Made Up Person',
+			'WP_BUYER_EMAIL' => $this->email(),
+			'WP_SOMETHING_ELSE' => 'not needed'
+		), $changes), function($value) { return $value !== null; });
+	}
+	
+	private function send($type, $txn, $changes = array()) {
+		$_POST = wp_slash($this->data($type, $txn, $changes));
+		try {
+			return $this->plugin->ipn->receive($this->product_id);
+		} finally {
+			$_POST = array();
+		}
+	}
+	
+	private function last() {
+		return $this->log->get_entries('', 1)[0];
+	}
+	
+	private function count_rows() {
+		return array_sum($this->log->count_by_status());
+	}
+	
+	private function orders($txn) {
+		return wc_get_orders(array('meta_key' => '_warriorplus_txn_id', 'meta_value' => $this->txn($txn), 'limit' => -1, 'type' => 'shop_order'));
+	}
+	
+	private function ids($orders) {
+		return array_map(function($order) { return $order->get_id(); }, $orders);
+	}
+	
+	private function make_product($item) {
+		$product = new WC_Product_Simple();
+		$product->set_name('Test ' . $item);
+		$product->set_regular_price('10');
+		$product->update_meta_data('_warriorplus_product_id', $item);
+		return $product->save();
+	}
+	
+	private function code($result) {
+		return is_wp_error($result) ? $result->get_error_code() : $result;
+	}
+	
+	private function outcome($callback) {
+		try {
+			call_user_func($callback);
+		} catch (RuntimeException $error) {
+			return $error->getMessage();
+		}
+		return 'nothing';
+	}
+	
+	private function render($screen) {
+		require_once ABSPATH . 'wp-admin/includes/admin.php';
+		set_current_screen('woocommerce_page_warriorplus-ipn-log');
+		ob_start();
+		$screen->render();
+		return ob_get_clean();
+	}
+	
+	private function same($expected, $actual, $name) {
+		$this->check($expected === $actual, $name . ($expected === $actual ? '' : ' (expected ' . wp_json_encode($expected) . ', got ' . wp_json_encode($actual) . ')'));
+	}
+	
+	private function check($ok, $name) {
+		$ok ? $this->passed++ : $this->failed++;
+		WP_CLI::log(($ok ? '  ok    ' : '  FAIL  ') . $name);
+	}
+}
+
+(new WarriorPlus_Log_Tests())->run();
