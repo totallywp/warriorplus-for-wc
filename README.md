@@ -92,10 +92,30 @@ The plugin creates a custom endpoint for receiving IPN notifications:
 |------|--------|
 | `sale` | Creates WooCommerce order |
 | `refund`, `RFND` | Processes refund |
-| `subscr_refunded` | Processes refund, if it is for the payment the order was made for |
+| `subscr_refunded` | Refunds the order of that payment |
+| `subscr_created` | Creates the order and subscription, if the sale did not do so yet |
+| `subscr_completed` | Creates an order for a later payment |
+| `subscr_failed_invalid`, `subscr_failed_declined` | Adds a note to the order and subscription |
+| `subscr_suspended` | Puts the subscription on hold |
+| `subscr_reactivated` | Reactivates subscription |
+| `subscr_ended` | Expires the subscription |
+| `dispute` | Puts the order and its subscription on hold |
 | `CANCEL-REBILL` | Cancels subscription |
 | `subscr_cancelled` | Cancels subscription |
 | `UNCANCEL-REBILL` | Reactivates subscription |
+
+### Subscriptions
+
+With [WooCommerce Subscriptions](https://woocommerce.com/products/woocommerce-subscriptions/), the sale of a subscription product also creates a subscription. WarriorPlus collects the payments: the subscription never plans or asks for a payment itself, and cancelling it in WooCommerce does not cancel it at WarriorPlus.
+
+- Every payment gets its own order, linked to the subscription. The customer and shop manager get the usual e-mails for it.
+- Without WooCommerce Subscriptions, or for other products, later payments still get an order. Messages that change the status of a subscription then have nothing to change.
+- Orders from before version 1.4.0 do not get a subscription afterwards.
+- Return `false` from the filter `warriorplus_for_wc_create_subscription` if you create subscriptions in another way.
+
+### Disputes
+
+A dispute (chargeback) puts the order on hold, once. WarriorPlus documents no message for the outcome: if you win, set the order back to its earlier status yourself; if WarriorPlus sends a refund, the order is refunded.
 
 ## Admin Features
 
@@ -235,6 +255,11 @@ wp eval-file tests/run.php
 They use made-up data, block all e-mail and HTTP requests, and remove what they create. They refuse to run unless the environment type is `local` or `development`.
 
 ## Changelog
+
+### 1.4.0
+- Subscriptions: creates them, makes an order for every payment, and follows suspensions, reactivations, cancellations and endings
+- Disputes put the order and its subscription on hold
+- A refund of a later subscription payment refunds the order of that payment
 
 ### 1.3.1
 - Refunds work with the names WarriorPlus documents: `refund` and `subscr_refunded`

@@ -224,7 +224,15 @@ class WarriorPlus_For_WC_Log_Table extends WP_List_Table {
 			'subscr_refunded' => __('Subscription payment refunded', 'warriorplus-for-wc'),
 			'CANCEL-REBILL' => __('Subscription cancelled', 'warriorplus-for-wc'),
 			'subscr_cancelled' => __('Subscription cancelled', 'warriorplus-for-wc'),
-			'UNCANCEL-REBILL' => __('Subscription reactivated', 'warriorplus-for-wc')
+			'UNCANCEL-REBILL' => __('Subscription reactivated', 'warriorplus-for-wc'),
+			'subscr_reactivated' => __('Subscription reactivated', 'warriorplus-for-wc'),
+			'subscr_created' => __('Subscription started', 'warriorplus-for-wc'),
+			'subscr_completed' => __('Subscription payment', 'warriorplus-for-wc'),
+			'subscr_failed_invalid' => __('Subscription payment failed', 'warriorplus-for-wc'),
+			'subscr_failed_declined' => __('Subscription payment failed', 'warriorplus-for-wc'),
+			'subscr_suspended' => __('Subscription suspended', 'warriorplus-for-wc'),
+			'subscr_ended' => __('Subscription ended', 'warriorplus-for-wc'),
+			'dispute' => __('Dispute', 'warriorplus-for-wc')
 		);
 		$type = isset($labels[$entry->type]) ? $labels[$entry->type] : $entry->type;
 		$html = $type !== '' ? esc_html($type) : '—';

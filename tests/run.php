@@ -90,6 +90,13 @@ class WarriorPlus_Log_Tests {
 		$this->cleaned = true;
 		
 		foreach ($wpdb->get_col($wpdb->prepare("SELECT ID FROM {$wpdb->users} WHERE user_email LIKE %s", strtolower($this->run) . '%@example.test')) as $user_id) {
+			foreach (function_exists('wcs_get_users_subscriptions') ? wcs_get_users_subscriptions($user_id) : array() as $subscription) {
+				try {
+					$subscription->delete(true);
+				} catch (Throwable $error) {
+					// With HPOS, WooCommerce Subscriptions 7.5 stumbles over this after the deletion
+				}
+			}
 			foreach (wc_get_orders(array('customer_id' => $user_id, 'limit' => -1, 'type' => 'shop_order')) as $order) {
 				$order->delete(true);
 			}
@@ -276,6 +283,7 @@ class WarriorPlus_Log_Tests {
 			$method->setAccessible(true);
 		}
 		$name = $method->invoke($this->log, array('WP_TXNID' => $this->txn('lock')));
+		$this->same($method->invoke($this->log, array('WP_SALE' => 's', 'WP_TXNID' => 'a')), $method->invoke($this->log, array('WP_SALE' => 's', 'WP_TXNID' => 'b')), 'messages about one sale share a lock');
 		$this->same('1', $other->get_var($other->prepare('SELECT GET_LOCK(%s, 0)', $name)), 'another request works on the transaction');
 		
 		$this->same('warriorplus_busy', $this->code($this->plugin->ipn->retry($failed->id)), 'the retry is refused');
@@ -385,7 +393,7 @@ class WarriorPlus_Log_Tests {
 		$this->send('sale', 'sr');
 		$status = function() { return $this->orders('sr')[0]->get_status(); };
 		$this->same(500, $this->send('subscr_refunded', 'sr', array('WP_SUBSCR_PAYMENT_NUM' => '3', 'WP_SUBSCR_PAYMENT_TXNID' => $this->txn('sr-3'))), 'a refund of the third payment answers 500');
-		$this->check(strpos($this->last()->message, 'later payment') !== false, 'with the reason in the log');
+		$this->check(strpos($this->last()->message, 'another payment') !== false, 'with the reason in the log');
 		$this->same('processing', $status(), 'and leaves the first order alone');
 		$this->same(500, $this->send('subscr_refunded', 'sr'), 'also when the payment is not given');
 		$this->same('processing', $status(), 'and leaves the first order alone');
@@ -396,6 +404,138 @@ class WarriorPlus_Log_Tests {
 		$this->send('sale', 'sr2');
 		$this->same(200, $this->send('subscr_refunded', 'sr2-x', array('WP_SUBSCR_PAYMENT_TXNID' => $this->txn('sr2'))), 'the ID of the payment is enough');
 		$this->same('refunded', $this->orders('sr2')[0]->get_status(), 'to refund its order');
+	}
+	
+	public function test_subscription() {
+		if (!class_exists('WC_Subscriptions')) {
+			WP_CLI::log('  skipped: WooCommerce Subscriptions is not active');
+			return;
+		}
+		$this->make_subscription_product();
+		$sub = function() { $all = array_values(wcs_get_subscriptions_for_order($this->orders('sb')[0])); return isset($all[0]) ? $all[0] : null; };
+		$ids = array('WP_ITEM_NUMBER' => $this->run . '-sub', 'WP_SUBSCR_ID' => 'sub-' . $this->run, 'WP_SALE' => 'sale_' . $this->run . '_sb');
+		$payment = function($number) use ($ids) { return array('WP_SUBSCR_PAYMENT_NUM' => (string) $number, 'WP_SUBSCR_PAYMENT_TXNID' => $this->txn("sb-$number"), 'WP_SUBSCR_PAYMENT_AMOUNT' => '7.50', 'WP_SALE_AMOUNT' => '9.00') + $ids; };
+		
+		$this->same(200, $this->send('sale', 'sb', array('WP_SALE_AMOUNT' => '7.50') + $ids), 'a sale answers 200');
+		$this->check((bool) $sub(), 'and makes a subscription');
+		$this->same('active', $sub()->get_status(), 'which is active');
+		$this->same(7.5, (float) $sub()->get_total(), 'with the amount paid');
+		$this->same('USD', $sub()->get_currency(), 'in the currency of the sale');
+		$this->same(0, (int) $sub()->get_time('next_payment'), 'and WooCommerce plans no payment');
+		$this->same(false, as_next_scheduled_action('woocommerce_scheduled_subscription_payment', array('subscription_id' => $sub()->get_id())), 'nor in its schedule');
+		$this->same('month', $sub()->get_billing_period(), 'with the period of the product');
+		
+		$this->same(200, $this->send('subscr_created', 'sb', $ids), 'the started message answers 200');
+		$this->same(200, $this->send('subscr_completed', 'sb', $payment(1)), 'and payment 1 too');
+		$this->same(1, count($this->orders('sb')) + count($this->orders('sb-1')), 'without a second order');
+		$this->same(1, count(wcs_get_subscriptions_for_order($this->orders('sb')[0])), 'or a second subscription');
+		
+		$this->same(200, $this->send('subscr_completed', 'sb', array('WP_BUYER_EMAIL' => null, 'WP_BUYER_NAME' => null) + $payment(2)), 'payment 2 without customer answers 200');
+		$this->same(200, $this->send('subscr_completed', 'sb', $payment(2)), 'a resent one too');
+		$renewals = $this->orders('sb-2');
+		$this->same(1, count($renewals), 'and there is one order for it');
+		$this->same(7.5, (float) $renewals[0]->get_total(), 'with the amount of that payment');
+		$this->same($this->email(), $renewals[0]->get_billing_email(), 'and the customer');
+		$this->same(array($renewals[0]->get_id()), array_values(array_map('intval', $sub()->get_related_orders('ids', 'renewal'))), 'linked to the subscription');
+		$this->same($renewals[0]->get_id(), (int) $this->last()->order_id, 'and in the log');
+		$this->same(1, count(wcs_get_users_subscriptions($renewals[0]->get_customer_id())), 'without a second subscription');
+		
+		$this->same(200, $this->send('subscr_failed_declined', 'sb', $payment(3)), 'a declined card answers 200');
+		$this->same('active', $sub()->get_status(), 'and is only noted');
+		$this->same(200, $this->send('subscr_suspended', 'sb', $ids), 'a suspension answers 200');
+		$this->same('on-hold', $sub()->get_status(), 'and puts the subscription on hold');
+		$this->same(200, $this->send('subscr_reactivated', 'sb', $ids), 'a reactivation answers 200');
+		$this->same('active', $sub()->get_status(), 'and makes it active again');
+		$this->same(0, (int) $sub()->get_time('next_payment'), 'still without a planned payment');
+		$this->send('subscr_suspended', 'sb', $ids);
+		$this->send('subscr_completed', 'sb', $payment(3));
+		$this->same('active', $sub()->get_status(), 'a payment also ends a suspension');
+		
+		$this->same(200, $this->send('subscr_refunded', 'sb', $payment(2)), 'a refund of payment 2 answers 200');
+		$this->same('refunded', $this->orders('sb-2')[0]->get_status(), 'and refunds that order');
+		$this->same('processing', $this->orders('sb')[0]->get_status(), 'not the first');
+		$this->same('processing', $this->orders('sb-3')[0]->get_status(), 'nor the third');
+		
+		$this->same(200, $this->send('dispute', 'sb-3', array('WP_SUBSCR_PAYMENT_NUM' => '3') + $payment(3)), 'a dispute of payment 3 answers 200');
+		$this->same('on-hold', $this->orders('sb-3')[0]->get_status(), 'and puts that order on hold');
+		$this->same('on-hold', $sub()->get_status(), 'and the subscription');
+		$this->send('subscr_completed', 'sb', $payment(4));
+		$this->same('on-hold', $sub()->get_status(), 'a payment does not end that');
+		$this->orders('sb-3')[0]->update_status('processing');
+		$this->send('subscr_completed', 'sb', $payment(5));
+		$this->same('active', $sub()->get_status(), 'but does once the dispute is settled');
+		
+		$this->same(200, $this->send('subscr_cancelled', 'sb', $ids), 'a cancellation answers 200');
+		$this->same('cancelled', $sub()->get_status(), 'and cancels the subscription');
+		$this->same(200, $this->send('subscr_cancelled', 'sb', $ids), 'also when resent');
+		$this->same(200, $this->send('subscr_ended', 'sb', $ids), 'a late end message answers 200');
+		$this->same('cancelled', $sub()->get_status(), 'and changes nothing');
+	}
+	
+	public function test_subscription_in_another_order() {
+		if (!class_exists('WC_Subscriptions')) {
+			return;
+		}
+		$this->make_subscription_product();
+		$ids = array('WP_ITEM_NUMBER' => $this->run . '-sub', 'WP_SUBSCR_ID' => 'sub2-' . $this->run, 'WP_SALE' => 'sale_' . $this->run . '_so');
+		$count = function() { return count(wc_get_orders(array('customer' => $this->email(), 'limit' => -1, 'type' => 'shop_order', 'return' => 'ids'))); };
+		
+		$before = $count();
+		$this->same(200, $this->send('subscr_created', 'so-a', $ids), 'a subscription without a sale message answers 200');
+		$this->same($before + 1, $count(), 'and makes the order');
+		$order = $this->orders('so-a')[0];
+		$this->same(1, count(wcs_get_subscriptions_for_order($order)), 'and the subscription');
+		$this->same(200, $this->send('sale', 'so-b', $ids), 'a sale message with another transaction ID answers 200');
+		$this->same($before + 1, $count(), 'and makes no second order');
+		$this->send('subscr_ended', 'so-a', array('WP_TXNID' => null) + $ids);
+		$this->same('success', $this->last()->status, 'the end message works without a transaction ID');
+		$this->same('expired', current(wcs_get_subscriptions_for_order($order))->get_status(), 'and ends the subscription');
+		
+		$before = $count();
+		$late = array('WP_ITEM_NUMBER' => $this->run . '-sub', 'WP_SUBSCR_ID' => 'sub3-' . $this->run);
+		$this->send('subscr_completed', 'so-c', array('WP_SUBSCR_PAYMENT_NUM' => '4') + $late);
+		$this->send('subscr_completed', 'so-c', array('WP_SUBSCR_PAYMENT_NUM' => '5') + $late);
+		$this->same($before + 2, $count(), 'payments of an unknown subscription with one transaction ID each get an order');
+		$this->same(500, $this->send('dispute', 'so-x', array('WP_SUBSCR_PAYMENT_NUM' => '6') + $late), 'a dispute of an unknown payment answers 500');
+		
+		// Stops halfway, also in the subscription
+		$crash = function() { throw new Error('Crash'); };
+		$ids = array('WP_SALE' => 'sale_' . $this->run . '_sh', 'WP_SUBSCR_ID' => 'sub4-' . $this->run) + $ids;
+		add_action('woocommerce_subscription_status_active', $crash);
+		$this->same(200, $this->send('sale', 'sh', $ids), 'a problem with the subscription does not stop the sale');
+		remove_action('woocommerce_subscription_status_active', $crash);
+		$this->same('processing', $this->orders('sh')[0]->get_status(), 'the order is complete');
+		
+		$failed = function() { throw new Exception('Crash'); };
+		add_action('warriorplus_for_wc_order_ready', $failed, 99);
+		try { $this->send('subscr_completed', 'sh', array('WP_SUBSCR_PAYMENT_NUM' => '2') + $ids); } catch (Exception $error) {}
+		remove_action('warriorplus_for_wc_order_ready', $failed, 99);
+		$entry = $this->last();
+		$this->send('subscr_completed', 'sh', array('WP_SUBSCR_PAYMENT_NUM' => '3') + $ids);
+		$this->same('failed', $this->log->get($entry->id)->status, 'payment 3 does not close the failed payment 2');
+		$this->same(true, $this->plugin->ipn->retry($entry->id), 'which can be retried');
+		$renewal = wc_get_orders(array('meta_key' => '_warriorplus_txn_id', 'meta_value' => $this->txn('sh') . '#2'));
+		$this->same(1, count($renewal), 'into one order');
+		$this->same(1, count($renewal[0]->get_items()), 'with one product');
+		$this->same('1', $renewal[0]->get_meta('_warriorplus_renewal'), 'still known as a later payment');
+	}
+	
+	public function test_dispute() {
+		$this->same(500, $this->send('dispute', 'dp'), 'a dispute without an order answers 500');
+		$dispute = $this->last();
+		$this->send('sale', 'dp');
+		$this->same(true, $this->plugin->ipn->retry($dispute->id), 'once the order exists the retry works');
+		$this->same('on-hold', $this->orders('dp')[0]->get_status(), 'and puts the order on hold');
+		$this->orders('dp')[0]->update_status('completed');
+		$this->same(200, $this->send('dispute', 'dp'), 'a resent dispute answers 200');
+		$this->same('completed', $this->orders('dp')[0]->get_status(), 'and does not undo the decision of the shop manager');
+		
+		$this->send('sale', 'dp2');
+		$this->send('dispute', 'dp2');
+		$this->same(200, $this->send('refund', 'dp2'), 'a refund after a dispute answers 200');
+		$this->same('refunded', $this->orders('dp2')[0]->get_status(), 'and refunds the order');
+		$this->same(200, $this->send('dispute', 'dp2'), 'a late dispute answers 200');
+		$this->same('refunded', $this->orders('dp2')[0]->get_status(), 'and leaves it refunded');
 	}
 	
 	public function test_free_sale() {
@@ -661,6 +801,21 @@ class WarriorPlus_Log_Tests {
 		$product->set_regular_price('10');
 		$product->update_meta_data('_warriorplus_product_id', $item);
 		return $product->save();
+	}
+	
+	private function make_subscription_product() {
+		static $made = false;
+		if ($made) {
+			return;
+		}
+		$made = true;
+		$product = new WC_Product_Subscription();
+		$product->set_name('Test ' . $this->run . '-sub');
+		$product->set_regular_price('10');
+		foreach (array('_subscription_price' => '10', '_subscription_period' => 'month', '_subscription_period_interval' => '1', '_subscription_length' => '0', '_warriorplus_product_id' => $this->run . '-sub') as $key => $value) {
+			$product->update_meta_data($key, $value);
+		}
+		$product->save();
 	}
 	
 	private function code($result) {

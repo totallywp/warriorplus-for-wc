@@ -21,6 +21,13 @@ class WarriorPlus_For_WC_IPN {
 	private $order;
 	
 	/**
+	 * Subscriptions instance
+	 *
+	 * @var WarriorPlus_For_WC_Subscriptions
+	 */
+	private $subscriptions;
+	
+	/**
 	 * User instance
 	 *
 	 * @var WarriorPlus_For_WC_User
@@ -40,9 +47,11 @@ class WarriorPlus_For_WC_IPN {
 	 * @param WarriorPlus_For_WC_Order $order Order instance
 	 * @param WarriorPlus_For_WC_User $user User instance
 	 * @param WarriorPlus_For_WC_Log $log Notification log
+	 * @param WarriorPlus_For_WC_Subscriptions $subscriptions Subscriptions instance
 	 */
-	public function __construct($order, $user, $log) {
+	public function __construct($order, $user, $log, $subscriptions) {
 		$this->order = $order;
+		$this->subscriptions = $subscriptions;
 		$this->user = $user;
 		$this->log = $log;
 	}
@@ -337,7 +346,8 @@ class WarriorPlus_For_WC_IPN {
 	 */
 	private function process($log_id, $product_id, $post_data, $variation_id) {
 		// Verify the request has required fields
-		if (!isset($post_data['WP_TXNID'])) {
+		$type = WarriorPlus_For_WC_Order::get_field($post_data, 'WP_ACTION');
+		if (!isset($post_data['WP_TXNID']) && (strpos($type, 'subscr_') !== 0 || !$this->has_subscription_id($post_data))) {
 			$this->log_debug('IPN verification failed - missing transaction ID');
 			$this->log->fail($log_id, __('The notification has no transaction ID.', 'warriorplus-for-wc'));
 			// Hook: IPN verification failed - missing transaction ID
@@ -368,7 +378,8 @@ class WarriorPlus_For_WC_IPN {
 		// Hook: Allow filtering of transaction type
 		$transaction_type = apply_filters('warriorplus_for_wc_transaction_type', $transaction_type, $post_data, $variation_id);
 		
-		$transaction_id = sanitize_text_field(wp_unslash($post_data['WP_TXNID']));
+		$transaction_id = WarriorPlus_For_WC_Order::get_field($post_data, 'WP_TXNID');
+		$handler = $this->order; // Has the message about the result
 		
 		$this->log_debug('Processing transaction', array(
 			'transaction_type' => $transaction_type,
@@ -379,7 +390,35 @@ class WarriorPlus_For_WC_IPN {
 		
 		switch ($transaction_type) {
 			case 'sale':
-				$result = $this->order->process_sale($wc_product_id, $post_data, $variation_id);
+				if ((int) WarriorPlus_For_WC_Order::get_field($post_data, 'WP_SUBSCR_PAYMENT_NUM') > 1) {
+					$handler = $this->subscriptions;
+					$result = $handler->process_payment($wc_product_id, $post_data, $variation_id);
+				} else {
+					$result = $this->order->process_sale($wc_product_id, $post_data, $variation_id);
+				}
+				break;
+			
+			case 'subscr_created':
+			case 'subscr_completed':
+				$handler = $this->subscriptions;
+				$result = $handler->process_payment($wc_product_id, $post_data, $variation_id);
+				break;
+			
+			case 'subscr_failed_invalid':
+			case 'subscr_failed_declined':
+				$handler = $this->subscriptions;
+				$result = $handler->process_failed_payment($transaction_id, $post_data);
+				break;
+			
+			case 'subscr_suspended':
+			case 'subscr_ended':
+				$handler = $this->subscriptions;
+				$result = $handler->process_status($transaction_id, $post_data, $transaction_type === 'subscr_ended' ? 'expired' : 'on-hold');
+				break;
+			
+			case 'dispute':
+				$handler = $this->subscriptions;
+				$result = $handler->process_dispute($transaction_id, $post_data);
 				break;
 			
 			case 'refund':
@@ -394,6 +433,7 @@ class WarriorPlus_For_WC_IPN {
 				break;
 			
 			case 'UNCANCEL-REBILL':
+			case 'subscr_reactivated':
 				$result = $this->order->process_uncancel_rebill($transaction_id, $post_data, $variation_id);
 				break;
 			
@@ -407,14 +447,14 @@ class WarriorPlus_For_WC_IPN {
 		
 		if (!$result) {
 			$this->log_debug('Processing failed', $transaction_type);
-			$this->log->fail($log_id, $this->order->get_last_message(), $this->find_order_id($post_data));
+			$this->log->fail($log_id, $handler->get_last_message(), $this->find_order_id($post_data));
 			return 500;
 		}
 		
 		// Hook: After IPN processing completes
 		do_action('warriorplus_for_wc_after_ipn_processing', $product_id, $transaction_type, $wc_product_id, $post_data, $variation_id);
 		
-		$this->log_result($log_id, $transaction_type, $result, $post_data);
+		$this->log_result($log_id, $result, $post_data, $handler->get_last_message());
 		$this->log_debug('IPN processed successfully');
 		
 		return 200;
@@ -428,15 +468,15 @@ class WarriorPlus_For_WC_IPN {
 	 * result, but the log must not call it a success.
 	 *
 	 * @param int $log_id Log entry ID
-	 * @param string $transaction_type Transaction type
-	 * @param mixed $result Result from the order class
+	 * @param mixed $result Result from the order or subscription class
 	 * @param array $post_data Notification data
+	 * @param string $message Remark, if any
 	 */
-	private function log_result($log_id, $transaction_type, $result, $post_data) {
-		$order_id = $transaction_type === 'sale' ? $result->get_id() : $this->find_order_id($post_data);
-		$message = $this->order->get_last_message();
+	private function log_result($log_id, $result, $post_data, $message) {
+		$is_payment = $result instanceof WC_Order;
+		$order_id = $is_payment ? $result->get_id() : $this->find_order_id($post_data);
 		
-		if ($transaction_type === 'sale' && !$order_id) {
+		if ($is_payment && !$order_id) {
 			$this->log->fail($log_id, __('WooCommerce could not save the order.', 'warriorplus-for-wc'));
 			return;
 		}
@@ -453,6 +493,22 @@ class WarriorPlus_For_WC_IPN {
 		}
 		
 		$this->log->succeed($log_id, $message, $order_id);
+	}
+	
+	/**
+	 * Whether a notification without transaction ID can still be matched
+	 *
+	 * @param array $post_data Notification data
+	 * @return bool
+	 */
+	private function has_subscription_id($post_data) {
+		foreach (array('WP_SUBSCR_PAYMENT_TXNID', 'WP_SUBSCR_ID', 'WP_SALE', 'WP_SALEID') as $field) {
+			if (WarriorPlus_For_WC_Order::get_field($post_data, $field) !== '') {
+				return true;
+			}
+		}
+		
+		return false;
 	}
 	
 	/**
