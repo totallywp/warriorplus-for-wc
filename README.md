@@ -208,6 +208,8 @@ Look at **WooCommerce → WarriorPlus log** first: it gives the reason. Then:
 
 The plugin validates that the sale amount is within 50% of the product price. Ensure your WarriorPlus and WooCommerce prices align.
 
+The order total is the amount WarriorPlus sent (`WP_SALE_AMOUNT`), including any tax your shop charges. The plugin does not convert currencies: the amount is booked in your shop's currency. If the amount is missing, zero or not a number, the WooCommerce product price is used.
+
 ### Rate limiting
 
 By default, the plugin limits IPN requests to 30 per minute per IP. If you're receiving many legitimate requests, increase the limit using the `warriorplus_for_wc_ipn_rate_limit` filter.
@@ -236,6 +238,7 @@ They use made-up data, block all e-mail and HTTP requests, and remove what they 
 ### Unreleased
 - Added a log of WarriorPlus notifications, with retry (WooCommerce → WarriorPlus log)
 - Notifications for the same transaction that arrive at the same moment no longer make two orders
+- Orders now get the amount paid at WarriorPlus, instead of the WooCommerce product price
 
 ### 1.2.2
 - Version bump
