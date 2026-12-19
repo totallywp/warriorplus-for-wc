@@ -14,6 +14,22 @@ if (!defined('ABSPATH')) {
 class WarriorPlus_For_WC_User {
 	
 	/**
+	 * Why the last create_or_get_user() call failed, for the notification log
+	 *
+	 * @var string
+	 */
+	private $last_error = '';
+	
+	/**
+	 * Get the reason the last create_or_get_user() call failed
+	 *
+	 * @return string
+	 */
+	public function get_last_error() {
+		return $this->last_error;
+	}
+	
+	/**
 	 * Create or get WordPress user
 	 *
 	 * @param string $email Email address
@@ -22,6 +38,8 @@ class WarriorPlus_For_WC_User {
 	 * @return int|false User ID or false on failure
 	 */
 	public function create_or_get_user($email, $first_name, $last_name) {
+		$this->last_error = '';
+		
 		// Hook: Before user creation/retrieval process
 		do_action('warriorplus_for_wc_before_user_process', $email, $first_name, $last_name);
 		
@@ -66,6 +84,11 @@ class WarriorPlus_For_WC_User {
 		$user_id = wp_create_user($username, $password, $email);
 		
 		if (is_wp_error($user_id)) {
+			$this->last_error = sprintf(
+				/* translators: %s: reason given by WordPress */
+				__('The customer account could not be created: %s', 'warriorplus-for-wc'),
+				$user_id->get_error_message()
+			);
 			// Hook: User creation failed
 			do_action('warriorplus_for_wc_user_creation_error', $user_id, $username, $email, $first_name, $last_name);
 			return false;

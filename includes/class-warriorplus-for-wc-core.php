@@ -63,6 +63,20 @@ class WarriorPlus_For_WC_Core {
 	public $admin;
 	
 	/**
+	 * Notification log
+	 *
+	 * @var WarriorPlus_For_WC_Log
+	 */
+	public $log;
+	
+	/**
+	 * Notification log screen
+	 *
+	 * @var WarriorPlus_For_WC_Log_Screen
+	 */
+	public $log_screen;
+	
+	/**
 	 * Constructor
 	 */
 	public function __construct() {
@@ -107,8 +121,10 @@ class WarriorPlus_For_WC_Core {
 		$this->product = new WarriorPlus_For_WC_Product();
 		$this->user = new WarriorPlus_For_WC_User();
 		$this->order = new WarriorPlus_For_WC_Order($this->user);
-		$this->ipn = new WarriorPlus_For_WC_IPN($this->order, $this->user);
+		$this->log = new WarriorPlus_For_WC_Log($this->settings);
+		$this->ipn = new WarriorPlus_For_WC_IPN($this->order, $this->user, $this->log);
 		$this->admin = new WarriorPlus_For_WC_Admin();
+		$this->log_screen = new WarriorPlus_For_WC_Log_Screen($this->log, $this->ipn);
 	}
 	
 	/**
@@ -119,8 +135,10 @@ class WarriorPlus_For_WC_Core {
 		require_once plugin_dir_path(__FILE__) . 'class-warriorplus-for-wc-product.php';
 		require_once plugin_dir_path(__FILE__) . 'class-warriorplus-for-wc-user.php';
 		require_once plugin_dir_path(__FILE__) . 'class-warriorplus-for-wc-order.php';
+		require_once plugin_dir_path(__FILE__) . 'class-warriorplus-for-wc-log.php';
 		require_once plugin_dir_path(__FILE__) . 'class-warriorplus-for-wc-ipn.php';
 		require_once plugin_dir_path(__FILE__) . 'class-warriorplus-for-wc-admin.php';
+		require_once plugin_dir_path(__FILE__) . 'class-warriorplus-for-wc-log-screen.php';
 	}
 	
 	/**

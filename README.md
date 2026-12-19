@@ -11,6 +11,7 @@ Seamlessly integrate WarriorPlus payments with your WooCommerce store. Automatic
 - **Product Variations** - Support for variable products with unique IPN URLs per variation
 - **Affiliate Tracking** - Captures and stores affiliate ID information on orders
 - **Admin Dashboard** - View WarriorPlus transaction details, search orders by transaction ID
+- **Notification Log** - See which WarriorPlus notifications succeeded or failed, and retry a failed one
 - **Secure IPN Processing** - Security key verification, rate limiting, and input validation
 
 ## Requirements
@@ -103,8 +104,21 @@ The plugin creates a custom endpoint for receiving IPN notifications:
 - Sortable "WarriorPlus Transaction" column in orders list
 - Search orders by transaction ID
 
+### Notification log
+
+**WooCommerce → WarriorPlus log** lists the notifications WarriorPlus sent, with the result and the reason of a failure. The menu shows how many failed.
+
+- **Retry** processes a failed notification again, after you solved the cause (for example a missing WarriorPlus Product ID). It uses the same code and duplicate check as a new notification, so a transaction that already has an order does not get a second one.
+- **Mark as solved** closes a failed notification you handled in another way.
+- A retry is refused when it could do harm: no transaction ID, a sale that WarriorPlus has refunded since, or a subscription change that a newer notification has reversed.
+- Entries are deleted after 90 days. The customer's name, e-mail address and address are kept only while a notification is failed; they are removed when it succeeds or is closed. The security key is never stored.
+- Notifications with a wrong or missing security key are not stored. The screen only shows when the last one arrived.
+- Without a security key in the settings, anyone can send notifications. The log then keeps the newest 500 and marks them as "not verified".
+- The log is part of WordPress's personal data export and erase tools, and is removed when you delete the plugin.
+
 ### Dashboard Widget
 
+- Warns about failed notifications
 - Shows recent WarriorPlus orders
 - Quick access to filtered orders list
 
@@ -157,9 +171,29 @@ add_filter('warriorplus_for_wc_ipn_rate_window', function($seconds) {
 });
 ```
 
+```php
+// Keep log entries for another number of days (default 90)
+add_filter('warriorplus_for_wc_log_retention_days', function($days) {
+    return 30;
+});
+
+// Store an extra field for retries (default: only the fields the plugin itself uses)
+add_filter('warriorplus_for_wc_log_fields', function($fields) {
+    $fields[] = 'WP_EXAMPLE';
+    return $fields;
+});
+
+// Seconds to wait when another request is handling the same transaction
+add_filter('warriorplus_for_wc_lock_timeout', function($seconds) {
+    return 20;
+});
+```
+
 ## Troubleshooting
 
 ### Orders not being created
+
+Look at **WooCommerce → WarriorPlus log** first: it gives the reason. Then:
 
 1. Verify your Security Key matches in both plugin settings and WarriorPlus
 2. Check that the WarriorPlus Product ID is set on your WooCommerce product
@@ -187,7 +221,21 @@ By default, the plugin limits IPN requests to 30 per minute per IP. If you're re
 - **Idempotency** - Prevents duplicate orders from IPN retries
 - **PII Redaction** - Sensitive data is redacted in debug logs
 
+## Tests
+
+The tests for the notification log run on your existing local development site, from the plugin folder, with [WP-CLI](https://wp-cli.org/):
+
+```
+wp eval-file tests/run.php
+```
+
+They use made-up data, block all e-mail and HTTP requests, and remove what they create. They refuse to run unless the environment type is `local` or `development`.
+
 ## Changelog
+
+### Unreleased
+- Added a log of WarriorPlus notifications, with retry (WooCommerce → WarriorPlus log)
+- Notifications for the same transaction that arrive at the same moment no longer make two orders
 
 ### 1.2.2
 - Version bump

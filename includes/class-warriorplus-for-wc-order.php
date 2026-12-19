@@ -21,6 +21,14 @@ class WarriorPlus_For_WC_Order {
 	private $user;
 	
 	/**
+	 * What happened in the last process_*() call, for the notification log.
+	 * Empty when there is nothing special to say.
+	 *
+	 * @var string
+	 */
+	private $last_message = '';
+	
+	/**
 	 * Constructor
 	 *
 	 * @param WarriorPlus_For_WC_User $user User instance
@@ -39,6 +47,15 @@ class WarriorPlus_For_WC_Order {
 	}
 	
 	/**
+	 * Why the last process_*() call failed, or a remark about its success
+	 *
+	 * @return string
+	 */
+	public function get_last_message() {
+		return $this->last_message;
+	}
+	
+	/**
 	 * Process sale transaction and create order
 	 *
 	 * @param int $wc_product_id WooCommerce product ID
@@ -47,16 +64,22 @@ class WarriorPlus_For_WC_Order {
 	 * @return WC_Order|false Order object or false on failure
 	 */
 	public function process_sale($wc_product_id, $post_data, $variation_id = null) {
+		$this->last_message = '';
+		$unfinished_order = null;
+
 		// Extract and sanitize transaction ID once for reuse throughout the method
 		$wp_txnid = isset($post_data['WP_TXNID']) ? sanitize_text_field(wp_unslash($post_data['WP_TXNID'])) : '';
 
 		// Idempotency check: Prevent duplicate orders from IPN retries
 		// Note: Empty transaction IDs cannot be deduplicated - WarriorPlus should always send WP_TXNID
-		// Note: This check-then-create pattern has a theoretical race condition under extreme concurrency.
-		// For most use cases this is acceptable; high-volume scenarios should use async processing with locks.
+		// Note: WarriorPlus_For_WC_IPN holds a lock on the transaction ID around this check and the creation below.
 		if (!empty($wp_txnid)) {
 			$existing_order = $this->get_order_by_transaction_id($wp_txnid);
-			if ($existing_order) {
+			if ($existing_order && $existing_order->get_meta('_warriorplus_unfinished')) {
+				// An earlier attempt stopped halfway: finish that order instead of making a second one
+				$unfinished_order = $existing_order;
+			} elseif ($existing_order) {
+				$this->last_message = __('The order for this transaction already existed. No new order was made.', 'warriorplus-for-wc');
 				// Order already exists for this transaction - return existing order
 				do_action('warriorplus_for_wc_duplicate_ipn_detected', $existing_order, $wp_txnid, $post_data, $variation_id);
 				return $existing_order;
@@ -92,6 +115,7 @@ class WarriorPlus_For_WC_Order {
 		$user_id = $this->user->create_or_get_user($customer_data['email'], $customer_data['first_name'], $customer_data['last_name']);
 		
 		if (!$user_id) {
+			$this->last_message = $this->user->get_last_error();
 			// Hook: User creation failed
 			do_action('warriorplus_for_wc_user_creation_failed', $customer_data, $post_data, $variation_id);
 			return false;
@@ -122,6 +146,7 @@ class WarriorPlus_For_WC_Order {
 		}
 		
 		if (!$product_for_order) {
+			$this->last_message = __('The WooCommerce product could not be loaded.', 'warriorplus-for-wc');
 			// Hook: Product not found
 			do_action('warriorplus_for_wc_product_not_found_for_order', $wc_product_id, $variation_id, $post_data);
 			return false;
@@ -138,11 +163,18 @@ class WarriorPlus_For_WC_Order {
 		// Hook: Allow filtering of order status
 		$order_status = apply_filters('warriorplus_for_wc_sale_order_status', $order_status, $wc_product_id, $product_for_order, $post_data, $variation_id);
 		
-		// Create WooCommerce order
-		$order = wc_create_order(array(
-			'customer_id' => $user_id,
-			'status' => $order_status
-		));
+		// Create WooCommerce order, or start again with the one an earlier attempt left unfinished
+		if ($unfinished_order) {
+			$order = $unfinished_order;
+			$order->remove_order_items();
+		} else {
+			$order = $this->create_order($user_id, $order_status, $wp_txnid);
+		}
+		
+		if (is_wp_error($order)) {
+			$this->last_message = $order->get_error_message();
+			return false;
+		}
 		
 		$order->add_product($product_for_order, 1);
 
@@ -240,6 +272,8 @@ class WarriorPlus_For_WC_Order {
 			}
 		}
 		
+		// From here on the order is complete: a later attempt must leave it alone
+		$order->delete_meta_data('_warriorplus_unfinished');
 		$order->save();
 		
 		// Hook: Before payment completion
@@ -260,6 +294,36 @@ class WarriorPlus_For_WC_Order {
 	}
 	
 	/**
+	 * Create the order, with its transaction ID in the very first save
+	 *
+	 * If processing stops before the order is complete, the next attempt finds it
+	 * by its transaction ID and finishes it, rather than making a duplicate.
+	 *
+	 * @param int $user_id User ID
+	 * @param string $order_status Order status
+	 * @param string $wp_txnid WarriorPlus transaction ID
+	 * @return WC_Order|WP_Error
+	 */
+	private function create_order($user_id, $order_status, $wp_txnid) {
+		$mark_order = function($order) use (&$mark_order, $wp_txnid) {
+			remove_action('woocommerce_before_order_object_save', $mark_order, 1);
+			$order->update_meta_data('_warriorplus_txn_id', $wp_txnid);
+			$order->update_meta_data('_warriorplus_unfinished', '1');
+		};
+		
+		add_action('woocommerce_before_order_object_save', $mark_order, 1);
+		
+		$order = wc_create_order(array(
+			'customer_id' => $user_id,
+			'status' => $order_status
+		));
+		
+		remove_action('woocommerce_before_order_object_save', $mark_order, 1);
+		
+		return $order;
+	}
+	
+	/**
 	 * Process refund transaction
 	 *
 	 * @param string $transaction_id Transaction ID
@@ -268,6 +332,8 @@ class WarriorPlus_For_WC_Order {
 	 * @return WC_Order_Refund|false
 	 */
 	public function process_refund($transaction_id, $post_data, $variation_id = null) {
+		$this->last_message = '';
+
 		// Hook: Before refund processing begins
 		do_action('warriorplus_for_wc_before_refund_processing', $transaction_id, $post_data, $variation_id);
 		
@@ -278,6 +344,7 @@ class WarriorPlus_For_WC_Order {
 		$order = $this->get_order_by_transaction_id($transaction_id);
 
 		if (!$order) {
+			$this->last_message = __('No order was found for this transaction.', 'warriorplus-for-wc');
 			// Hook: Order not found for refund
 			do_action('warriorplus_for_wc_refund_order_not_found', $transaction_id, $post_data, $variation_id);
 			return false;
@@ -297,6 +364,7 @@ class WarriorPlus_For_WC_Order {
 
 			// Validate refund amount is positive and doesn't exceed order total
 			if ($requested_amount <= 0) {
+				$this->last_message = __('The refund amount is not valid.', 'warriorplus-for-wc');
 				do_action('warriorplus_for_wc_invalid_refund_amount', $requested_amount, $order, $post_data, $variation_id);
 				return false;
 			}
@@ -315,6 +383,7 @@ class WarriorPlus_For_WC_Order {
 
 		// Final validation after filter
 		if ($refund_amount <= 0 || $refund_amount > $order_total) {
+			$this->last_message = __('The refund amount is not valid.', 'warriorplus-for-wc');
 			do_action('warriorplus_for_wc_refund_amount_invalid_after_filter', $refund_amount, $order_total, $order);
 			return false;
 		}
@@ -345,6 +414,8 @@ class WarriorPlus_For_WC_Order {
 	 * @return bool Success status
 	 */
 	public function process_cancel_rebill($transaction_id, $post_data, $variation_id = null) {
+		$this->last_message = '';
+
 		// Hook: Before cancel rebill processing begins
 		do_action('warriorplus_for_wc_before_cancel_rebill_processing', $transaction_id, $post_data, $variation_id);
 		
@@ -362,6 +433,10 @@ class WarriorPlus_For_WC_Order {
 				
 				$subscriptions = wcs_get_subscriptions_for_order($order->get_id());
 				
+				if (empty($subscriptions)) {
+					$this->last_message = __('The order has no subscription, so nothing was changed.', 'warriorplus-for-wc');
+				}
+				
 				foreach ($subscriptions as $subscription) {
 					$subscription->update_status('cancelled', 'WarriorPlus subscription cancelled - Transaction: ' . $transaction_id);
 					
@@ -375,6 +450,10 @@ class WarriorPlus_For_WC_Order {
 				return true;
 			}
 		}
+		
+		$this->last_message = class_exists('WC_Subscriptions_Manager')
+			? __('No order was found for this transaction.', 'warriorplus-for-wc')
+			: __('WooCommerce Subscriptions is not active, so there is no subscription to change.', 'warriorplus-for-wc');
 		
 		// Hook: Order not found for cancel rebill
 		do_action('warriorplus_for_wc_cancel_rebill_order_not_found', $transaction_id, $post_data, $variation_id);
@@ -391,6 +470,8 @@ class WarriorPlus_For_WC_Order {
 	 * @return bool Success status
 	 */
 	public function process_uncancel_rebill($transaction_id, $post_data, $variation_id = null) {
+		$this->last_message = '';
+
 		// Hook: Before uncancel rebill processing begins
 		do_action('warriorplus_for_wc_before_uncancel_rebill_processing', $transaction_id, $post_data, $variation_id);
 		
@@ -407,6 +488,10 @@ class WarriorPlus_For_WC_Order {
 				
 				$subscriptions = wcs_get_subscriptions_for_order($order->get_id());
 				
+				if (empty($subscriptions)) {
+					$this->last_message = __('The order has no subscription, so nothing was changed.', 'warriorplus-for-wc');
+				}
+				
 				foreach ($subscriptions as $subscription) {
 					$subscription->update_status('active', 'WarriorPlus subscription reactivated - Transaction: ' . $transaction_id);
 					
@@ -420,6 +505,10 @@ class WarriorPlus_For_WC_Order {
 				return true;
 			}
 		}
+		
+		$this->last_message = class_exists('WC_Subscriptions_Manager')
+			? __('No order was found for this transaction.', 'warriorplus-for-wc')
+			: __('WooCommerce Subscriptions is not active, so there is no subscription to change.', 'warriorplus-for-wc');
 		
 		// Hook: Order not found for uncancel rebill
 		do_action('warriorplus_for_wc_uncancel_rebill_order_not_found', $transaction_id, $post_data, $variation_id);
@@ -450,7 +539,7 @@ class WarriorPlus_For_WC_Order {
 	 * @param string $transaction_id WarriorPlus transaction ID
 	 * @return WC_Order|false Order object or false if not found
 	 */
-	private function get_order_by_transaction_id($transaction_id) {
+	public function get_order_by_transaction_id($transaction_id) {
 		$orders = wc_get_orders(array(
 			'meta_key' => '_warriorplus_txn_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
 			'meta_value' => $transaction_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value

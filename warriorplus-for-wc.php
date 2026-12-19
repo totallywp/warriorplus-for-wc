@@ -78,6 +78,9 @@ function warriorplus_for_wc_deactivate() {
 		remove_action('init', array($instance, 'add_endpoints'));
 	}
 
+	// Stop the daily clean-up of the notification log
+	wp_clear_scheduled_hook('warriorplus_for_wc_log_cleanup');
+
 	// Flush rules - since our rules aren't registered, they'll be removed
 	flush_rewrite_rules();
 }
