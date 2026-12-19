@@ -91,7 +91,8 @@ The plugin creates a custom endpoint for receiving IPN notifications:
 | Type | Action |
 |------|--------|
 | `sale` | Creates WooCommerce order |
-| `RFND` | Processes refund |
+| `refund`, `RFND` | Processes refund |
+| `subscr_refunded` | Processes refund, if it is for the payment the order was made for |
 | `CANCEL-REBILL` | Cancels subscription |
 | `subscr_cancelled` | Cancels subscription |
 | `UNCANCEL-REBILL` | Reactivates subscription |
@@ -208,7 +209,7 @@ Look at **WooCommerce → WarriorPlus log** first: it gives the reason. Then:
 
 The plugin validates that the sale amount is within 50% of the product price. Ensure your WarriorPlus and WooCommerce prices align.
 
-The order total is the amount WarriorPlus sent (`WP_SALE_AMOUNT`), including any tax your shop charges. The order is saved in the currency WarriorPlus sent (`WP_SALE_CURRENCY`), or in US dollars if it sent none. Nothing is converted, so if your shop uses another currency, keep in mind that WooCommerce's sales reports add up the amounts of all orders without looking at their currency. If the amount is missing, zero or not a number, the WooCommerce product price is used, in your shop's currency.
+The order total is the amount WarriorPlus sent (`WP_SALE_AMOUNT`), including any tax your shop charges. The order is saved in the currency WarriorPlus sent (`WP_SALE_CURRENCY`), or in US dollars if it sent none. Nothing is converted, so if your shop uses another currency, keep in mind that WooCommerce's sales reports add up the amounts of all orders without looking at their currency. A free sale (amount 0) becomes an order of 0. If the amount is missing, negative or not a number, the WooCommerce product price is used, in your shop's currency.
 
 ### Rate limiting
 
@@ -234,6 +235,12 @@ wp eval-file tests/run.php
 They use made-up data, block all e-mail and HTTP requests, and remove what they create. They refuse to run unless the environment type is `local` or `development`.
 
 ## Changelog
+
+### 1.3.1
+- Refunds work with the names WarriorPlus documents: `refund` and `subscr_refunded`
+- A refund is also matched by WarriorPlus's sale ID, and never without any ID
+- Free sales become an order of 0 instead of the product price
+- The security key is no longer saved with orders, and is removed from existing orders within a few days
 
 ### 1.3.0
 - Added a log of WarriorPlus notifications, with retry (WooCommerce → WarriorPlus log)

@@ -401,7 +401,7 @@ class WarriorPlus_For_WC_Log {
 			return __('It arrived before a security key was set, so nothing proves that WarriorPlus sent it.', 'warriorplus-for-wc');
 		}
 		
-		if ($entry->type === 'sale' && $this->has_other($entry, array('RFND'), 0)) {
+		if ($entry->type === 'sale' && $this->has_other($entry, array('refund', 'RFND'), 0)) {
 			return __('WarriorPlus has also reported a refund for this sale.', 'warriorplus-for-wc');
 		}
 		
@@ -622,6 +622,7 @@ class WarriorPlus_For_WC_Log {
 		$wpdb->query('DROP TABLE IF EXISTS ' . self::table());
 		delete_option(self::DB_VERSION_OPTION);
 		delete_option(self::REFUSED_OPTION);
+		delete_option('warriorplus_for_wc_keys_removed');
 		delete_transient('warriorplus_for_wc_log_install_failed');
 		wp_clear_scheduled_hook(self::CLEANUP_HOOK);
 	}
@@ -662,6 +663,12 @@ class WarriorPlus_For_WC_Log {
 			'WP_ITEM_NUMBER',
 			'WP_SALE_AMOUNT',
 			'WP_SALE_CURRENCY',
+			'WP_SALE',
+			'WP_SALEID',
+			'WP_PAYMETHOD',
+			'WP_SUBSCR_PAYMENT_NUM',
+			'WP_SUBSCR_PAYMENT_AMOUNT',
+			'WP_SUBSCR_PAYMENT_TXNID',
 			'WP_BUYER_NAME',
 			'WP_BUYER_EMAIL',
 			'WP_BUYER_ADDRESS1',

@@ -44,6 +44,9 @@ class WarriorPlus_For_WC_Order {
 	private function init_hooks() {
 		// Add WarriorPlus order notes
 		add_action('warriorplus_for_wc_after_sale_processing', array($this, 'add_warriorplus_order_note'), 10, 4);
+		
+		// Runs with the daily clean-up of the log
+		add_action(WarriorPlus_For_WC_Log::CLEANUP_HOOK, array($this, 'remove_stored_security_keys'));
 	}
 	
 	/**
@@ -180,7 +183,9 @@ class WarriorPlus_For_WC_Order {
 
 		// Set order amount from WarriorPlus with validation
 		$sale_amount = null;
-		if (isset($post_data['WP_SALE_AMOUNT']) && !empty($post_data['WP_SALE_AMOUNT'])) {
+		if ($this->is_free_sale($post_data)) {
+			$sale_amount = 0.0;
+		} elseif (isset($post_data['WP_SALE_AMOUNT']) && !empty($post_data['WP_SALE_AMOUNT'])) {
 			$sale_amount = $this->parse_amount($post_data['WP_SALE_AMOUNT']);
 			$product_price = floatval($product_for_order->get_price());
 
@@ -232,7 +237,8 @@ class WarriorPlus_For_WC_Order {
 		// Collect all WP_ and IPN_ prefixed POST variables
 		$wp_data = array();
 		foreach ($post_data as $key => $value) {
-			if (strpos($key, 'WP_') === 0 || strpos($key, 'IPN_') === 0) {
+			// Orders can be read by more people and plugins than the settings, so the security key stays out
+			if ($key !== 'WP_SECURITYKEY' && (strpos($key, 'WP_') === 0 || strpos($key, 'IPN_') === 0)) {
 				$wp_data[$key] = sanitize_text_field($value);
 			}
 		}
@@ -346,6 +352,22 @@ class WarriorPlus_For_WC_Order {
 	}
 	
 	/**
+	 * Whether WarriorPlus reports a sale the customer paid nothing for
+	 *
+	 * @param array $post_data IPN POST data
+	 * @return bool
+	 */
+	private function is_free_sale($post_data) {
+		$amount = isset($post_data['WP_SALE_AMOUNT']) ? trim(sanitize_text_field(wp_unslash($post_data['WP_SALE_AMOUNT']))) : '';
+		
+		if ($amount !== '') {
+			return is_numeric($amount) && floatval($amount) == 0;
+		}
+		
+		return isset($post_data['WP_PAYMETHOD']) && strtolower(trim(sanitize_text_field(wp_unslash($post_data['WP_PAYMETHOD'])))) === 'free';
+	}
+	
+	/**
 	 * Get the currency of the amount WarriorPlus sent
 	 *
 	 * WarriorPlus documents WP_SALE_CURRENCY as "currently always USD", so that is
@@ -398,7 +420,7 @@ class WarriorPlus_For_WC_Order {
 	 * @param string $transaction_id Transaction ID
 	 * @param array $post_data IPN POST data
 	 * @param string|null $variation_id Variation ID (optional)
-	 * @return WC_Order_Refund|false
+	 * @return WC_Order_Refund|WP_Error|bool The refund, true when nothing was paid, false on failure
 	 */
 	public function process_refund($transaction_id, $post_data, $variation_id = null) {
 		$this->last_message = '';
@@ -409,16 +431,22 @@ class WarriorPlus_For_WC_Order {
 		// Hook: Allow filtering of transaction ID
 		$transaction_id = apply_filters('warriorplus_for_wc_refund_transaction_id', $transaction_id, $post_data, $variation_id);
 
-		// Find order with this transaction ID
-		$order = $this->get_order_by_transaction_id($transaction_id);
+		// Find the order of the payment that was refunded
+		$order = $this->find_order($transaction_id, $post_data);
+		$this->last_message = __('No order was found for this transaction.', 'warriorplus-for-wc');
+
+		if ($order && $this->is_other_payment($order, $post_data)) {
+			$this->last_message = __('This refund is for a later payment of a subscription. The plugin makes no order for those, so nothing was changed.', 'warriorplus-for-wc');
+			$order = false;
+		}
 
 		if (!$order) {
-			$this->last_message = __('No order was found for this transaction.', 'warriorplus-for-wc');
 			// Hook: Order not found for refund
 			do_action('warriorplus_for_wc_refund_order_not_found', $transaction_id, $post_data, $variation_id);
 			return false;
 		}
 
+		$this->last_message = '';
 		$order_id = $order->get_id();
 		
 		// Hook: Order found for refund
@@ -428,8 +456,18 @@ class WarriorPlus_For_WC_Order {
 		$order_total = floatval($order->get_total());
 		$refund_amount = $order_total; // Default to full refund
 
-		if (isset($post_data['WP_SALE_AMOUNT']) && !empty($post_data['WP_SALE_AMOUNT'])) {
-			$requested_amount = $this->parse_amount($post_data['WP_SALE_AMOUNT']);
+		// Nothing was paid, so there is no amount to refund
+		if ($order_total <= 0) {
+			$order->update_status('refunded', 'WarriorPlus refund processed - Transaction: ' . $transaction_id);
+			do_action('warriorplus_for_wc_after_refund_processing', null, $order, $transaction_id, $post_data, $variation_id);
+			return true;
+		}
+
+		$amount_field = $this->get_field($post_data, 'WP_ACTION') === 'subscr_refunded' && !empty($post_data['WP_SUBSCR_PAYMENT_AMOUNT']) ? 'WP_SUBSCR_PAYMENT_AMOUNT' : 'WP_SALE_AMOUNT';
+
+		if (isset($post_data[$amount_field]) && !empty($post_data[$amount_field])) {
+			// WarriorPlus does not document whether the amount of a refund is negative
+			$requested_amount = abs($this->parse_amount($post_data[$amount_field]));
 
 			// Validate refund amount is positive and doesn't exceed order total
 			if ($requested_amount <= 0) {
@@ -609,6 +647,11 @@ class WarriorPlus_For_WC_Order {
 	 * @return WC_Order|false Order object or false if not found
 	 */
 	public function get_order_by_transaction_id($transaction_id) {
+		// Without an ID the query would return some other order
+		if ((string) $transaction_id === '') {
+			return false;
+		}
+
 		$orders = wc_get_orders(array(
 			'meta_key' => '_warriorplus_txn_id', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
 			'meta_value' => $transaction_id, // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_value
@@ -616,6 +659,158 @@ class WarriorPlus_For_WC_Order {
 		));
 
 		return !empty($orders) ? reset($orders) : false;
+	}
+
+	/**
+	 * Find the order a notification about an earlier sale belongs to
+	 *
+	 * WarriorPlus does not document which transaction ID such a notification has,
+	 * so WarriorPlus's own ID of the sale is tried as well.
+	 *
+	 * @param string $transaction_id WarriorPlus transaction ID
+	 * @param array $post_data IPN POST data
+	 * @return WC_Order|false Order object or false if not found
+	 */
+	public function find_order($transaction_id, $post_data) {
+		$order = $this->get_order_by_transaction_id($this->get_field($post_data, 'WP_SUBSCR_PAYMENT_TXNID'));
+		
+		if (!$order) {
+			$order = $this->get_order_by_transaction_id($transaction_id);
+		}
+		
+		foreach (array('WP_SALE', 'WP_SALEID') as $field) {
+			$value = $this->get_field($post_data, $field);
+			
+			if ($order || $value === '') {
+				continue;
+			}
+			
+			// The ID is part of the stored notification, which is a serialized array
+			$orders = wc_get_orders(array(
+				'meta_key' => '_warriorplus_data', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
+				'meta_value' => serialize($field) . serialize($value), // phpcs:ignore
+				'meta_compare' => 'LIKE',
+				'type' => 'shop_order',
+				'limit' => 5
+			));
+			
+			foreach ($orders as $candidate) {
+				$data = $candidate->get_meta('_warriorplus_data');
+				if (is_array($data) && isset($data[$field]) && $data[$field] === $value) {
+					$order = $candidate;
+					break;
+				}
+			}
+		}
+		
+		return $order;
+	}
+
+	/**
+	 * Whether a refund is for another payment of a subscription than the one of this order
+	 *
+	 * @param WC_Order $order Order of the sale
+	 * @param array $post_data IPN POST data
+	 * @return bool
+	 */
+	private function is_other_payment($order, $post_data) {
+		$payment_txnid = $this->get_field($post_data, 'WP_SUBSCR_PAYMENT_TXNID');
+		$payment_number = (int) $this->get_field($post_data, 'WP_SUBSCR_PAYMENT_NUM');
+		
+		if ($payment_txnid !== '' && $payment_txnid === (string) $order->get_meta('_warriorplus_txn_id')) {
+			return false;
+		}
+		
+		// Without a payment number a subscription refund could be for any payment
+		return $payment_number > 1 || ($payment_number < 1 && $this->get_field($post_data, 'WP_ACTION') === 'subscr_refunded');
+	}
+
+	/**
+	 * Get a field of a notification
+	 *
+	 * @param array $post_data IPN POST data
+	 * @param string $field Field name
+	 * @return string Empty when it was not sent
+	 */
+	private function get_field($post_data, $field) {
+		return isset($post_data[$field]) ? sanitize_text_field(wp_unslash($post_data[$field])) : '';
+	}
+
+	/**
+	 * Remove the security key from orders made by version 1.3.0 and older
+	 *
+	 * Works on the stored data directly, so that no order counts as changed
+	 * and no webhooks or e-mails are sent.
+	 */
+	public function remove_stored_security_keys() {
+		global $wpdb;
+		
+		if (get_option('warriorplus_for_wc_keys_removed')) {
+			return;
+		}
+		
+		$stop_at = time() + 20;
+		$tables = array(
+			array($wpdb->postmeta, 'meta_id', 'post_id'),
+			array($wpdb->prefix . 'wc_orders_meta', 'id', 'order_id')
+		);
+		
+		foreach ($tables as $columns) {
+			list($table, $id, $order_id) = $columns;
+			$last_id = 0;
+			
+			if ($wpdb->get_var($wpdb->prepare('SHOW TABLES LIKE %s', $wpdb->esc_like($table))) !== $table) {
+				continue;
+			}
+			
+			do {
+				$rows = $wpdb->get_results($wpdb->prepare(
+					"SELECT {$id} AS id, {$order_id} AS order_id, meta_value FROM {$table} WHERE meta_key = '_warriorplus_data' AND meta_value LIKE %s AND {$id} > %d ORDER BY {$id} LIMIT 200",
+					'%' . $wpdb->esc_like('WP_SECURITYKEY') . '%',
+					$last_id
+				));
+				
+				foreach ($rows as $row) {
+					$last_id = $row->id;
+					$data = maybe_unserialize($row->meta_value);
+					
+					if (is_array($data) && array_key_exists('WP_SECURITYKEY', $data)) {
+						unset($data['WP_SECURITYKEY']);
+						$wpdb->update($table, array('meta_value' => maybe_serialize($data)), array($id => $row->id));
+						wp_cache_delete($row->order_id, 'post_meta');
+						$this->forget_cached_order((int) $row->order_id);
+					}
+				}
+				
+				if ($rows && time() >= $stop_at) {
+					return; // The rest follows the next day
+				}
+			} while ($rows);
+		}
+		
+		update_option('warriorplus_for_wc_keys_removed', '1', false);
+	}
+
+	/**
+	 * Remove an order from WooCommerce's caches, after its data was changed directly
+	 *
+	 * @param int $order_id Order ID
+	 */
+	private function forget_cached_order($order_id) {
+		if (is_callable(array('WC_Order', 'generate_meta_cache_key'))) {
+			wp_cache_delete(WC_Order::generate_meta_cache_key($order_id, 'orders'), 'orders');
+		}
+		
+		// The newer order storage can have a cache of its own
+		$store = WC_Data_Store::load('order');
+		if (method_exists($store, 'has_callable') && $store->has_callable('clear_cached_data')) {
+			$store->clear_cached_data(array($order_id));
+		}
+		
+		// Newer versions also cache whole orders
+		if (function_exists('wc_get_container') && class_exists('Automattic\WooCommerce\Caches\OrderCache')) {
+			wc_get_container()->get('Automattic\WooCommerce\Caches\OrderCache')->remove($order_id);
+		}
 	}
 
 	/**
