@@ -28,14 +28,23 @@ class WarriorPlus_For_WC_IPN {
 	private $user;
 	
 	/**
+	 * Notification log
+	 *
+	 * @var WarriorPlus_For_WC_Log
+	 */
+	private $log;
+	
+	/**
 	 * Constructor
 	 *
 	 * @param WarriorPlus_For_WC_Order $order Order instance
 	 * @param WarriorPlus_For_WC_User $user User instance
+	 * @param WarriorPlus_For_WC_Log $log Notification log
 	 */
-	public function __construct($order, $user) {
+	public function __construct($order, $user, $log) {
 		$this->order = $order;
 		$this->user = $user;
+		$this->log = $log;
 	}
 	
 	/**
@@ -156,46 +165,188 @@ class WarriorPlus_For_WC_IPN {
 	}
 	
 	/**
-	 * Process IPN notification
+	 * Process IPN notification and send the answer
 	 *
 	 * @param string $product_id Product ID from URL
 	 * @param string|null $variation_id Variation ID from URL (optional)
 	 */
 	public function process_ipn($product_id, $variation_id = null) {
+		$status = $this->receive($product_id, $variation_id);
+		
+		switch ($status) {
+			case 200:
+				echo 'IPN processed successfully';
+				exit;
+			
+			case 400:
+				wp_die('Bad Request', 'Bad Request', array('response' => 400));
+				break;
+			
+			case 403:
+				wp_die('Forbidden', 'Forbidden', array('response' => 403));
+				break;
+			
+			case 429:
+				wp_die('Rate limit exceeded', 'Too Many Requests', array('response' => 429));
+				break;
+			
+			default:
+				wp_die('Processing failed', 'Error', array('response' => 500));
+		}
+	}
+	
+	/**
+	 * Check the incoming request, write it to the log and process it
+	 *
+	 * @param string $product_id Product ID from URL
+	 * @param string|null $variation_id Variation ID from URL (optional)
+	 * @return int HTTP status to answer with
+	 */
+	public function receive($product_id, $variation_id = null) {
 		// phpcs:disable WordPress.Security.NonceVerification.Missing -- IPN endpoint doesn't use nonces
-
+		
 		// Check rate limiting first
 		if ($this->is_rate_limited()) {
 			$this->log_debug('IPN request rate limited');
 			do_action('warriorplus_for_wc_ipn_rate_limited', $product_id);
-			wp_die('Rate limit exceeded', 'Too Many Requests', array('response' => 429));
+			
+			// A genuine notification that is turned away must not get lost unseen
+			if ($this->log->is_verified_source() && $this->verify_security_key()) {
+				$log_id = $this->log->start($_POST, $product_id, $variation_id);
+				$this->log->fail($log_id, __('Too many notifications arrived within a short time, so this one was turned away (rate limit).', 'warriorplus-for-wc'));
+			}
+			
+			return 429;
 		}
-
+		
 		$this->log_debug('IPN request received', array(
 			'product_id' => $product_id,
 			'variation_id' => $variation_id,
 			'post_data' => $_POST
 		));
-
+		
 		// Hook: Before IPN processing begins
 		do_action('warriorplus_for_wc_before_ipn_processing', $product_id, $_POST, $variation_id);
-
+		
 		// Verify security key (Critical security check)
 		if (!$this->verify_security_key()) {
+			// Anyone can send this: remember only that it happened, never what was sent
+			$this->log->note_refused();
 			do_action('warriorplus_for_wc_ipn_security_key_failed', $product_id, $_POST, $variation_id);
-			wp_die('Forbidden', 'Forbidden', array('response' => 403));
+			return 403;
 		}
-
+		
+		$log_id = $this->log->start($_POST, $product_id, $variation_id);
+		$locked = $this->log->lock($_POST, 10);
+		
+		// false: another request is handling this transaction right now.
+		// null: this database has no locks; go on, as the plugin always did.
+		if ($locked === false) {
+			$this->log_debug('Transaction is already being processed');
+			$this->log->fail($log_id, __('Another request was still handling this transaction.', 'warriorplus-for-wc'));
+			return 500;
+		}
+		
+		try {
+			return $this->handle($log_id, $product_id, $_POST, $variation_id);
+		} finally {
+			$this->log->unlock($_POST);
+		}
+		
+		// phpcs:enable WordPress.Security.NonceVerification.Missing
+	}
+	
+	/**
+	 * Process a failed notification from the log again
+	 *
+	 * Takes the same road as a new notification, under the same lock.
+	 *
+	 * @param int $log_id Log entry ID
+	 * @return true|WP_Error
+	 */
+	public function retry($log_id) {
+		$entry = $this->log->get($log_id);
+		
+		if (!$entry) {
+			return new WP_Error('warriorplus_gone', __('This notification is no longer in the log.', 'warriorplus-for-wc'));
+		}
+		
+		$post_data = wp_slash($this->log->get_payload($entry));
+		
+		if ($this->log->lock($post_data, 5) !== true) {
+			return new WP_Error('warriorplus_busy', __('This transaction is being handled right now, or the database cannot lock it. Nothing was done. Try again in a minute.', 'warriorplus-for-wc'));
+		}
+		
+		try {
+			// Look again now that nobody else can be working on it
+			$entry = $this->log->get($log_id);
+			$refusal = $entry ? $this->log->get_retry_refusal($entry) : __('This notification is no longer in the log.', 'warriorplus-for-wc');
+			
+			if ($refusal !== '') {
+				return new WP_Error('warriorplus_refused', $refusal);
+			}
+			
+			$variation_id = $entry->variation_id ? (int) $entry->variation_id : null;
+			
+			$this->log->restart($log_id);
+			do_action('warriorplus_for_wc_before_ipn_processing', (int) $entry->product_id, $post_data, $variation_id);
+			$this->handle($log_id, (int) $entry->product_id, $post_data, $variation_id);
+		} catch (Throwable $error) {
+			// handle() has logged its own errors; this covers the hook above
+			$this->log->fail($log_id, $error->getMessage());
+		} finally {
+			$this->log->unlock($post_data);
+		}
+		
+		$entry = $this->log->get($log_id);
+		
+		if (!$entry || $entry->status !== WarriorPlus_For_WC_Log::SUCCESS) {
+			return new WP_Error('warriorplus_failed', $entry ? $entry->message : '');
+		}
+		
+		return true;
+	}
+	
+	/**
+	 * Process a verified notification and log the result
+	 *
+	 * @param int $log_id Log entry ID
+	 * @param int $product_id Product ID from URL
+	 * @param array $post_data Notification data, slashed like $_POST
+	 * @param int|null $variation_id Variation ID from URL (optional)
+	 * @return int HTTP status to answer with
+	 * @throws Throwable Whatever the processing threw, after logging it
+	 */
+	private function handle($log_id, $product_id, $post_data, $variation_id) {
+		try {
+			return $this->process($log_id, $product_id, $post_data, $variation_id);
+		} catch (Throwable $error) {
+			$this->log->fail($log_id, $error->getMessage(), $this->find_order_id($post_data));
+			throw $error;
+		}
+	}
+	
+	/**
+	 * Process a verified notification
+	 *
+	 * @param int $log_id Log entry ID
+	 * @param int $product_id Product ID from URL
+	 * @param array $post_data Notification data, slashed like $_POST
+	 * @param int|null $variation_id Variation ID from URL (optional)
+	 * @return int HTTP status to answer with
+	 */
+	private function process($log_id, $product_id, $post_data, $variation_id) {
 		// Verify the request has required fields
-		if (!isset($_POST['WP_TXNID'])) {
+		if (!isset($post_data['WP_TXNID'])) {
 			$this->log_debug('IPN verification failed - missing transaction ID');
+			$this->log->fail($log_id, __('The notification has no transaction ID.', 'warriorplus-for-wc'));
 			// Hook: IPN verification failed - missing transaction ID
-			do_action('warriorplus_for_wc_ipn_verification_failed', $product_id, $_POST, $variation_id);
-			wp_die('Bad Request', 'Bad Request', array('response' => 400));
+			do_action('warriorplus_for_wc_ipn_verification_failed', $product_id, $post_data, $variation_id);
+			return 400;
 		}
 		
 		// Get WooCommerce product ID from WarriorPlus item number
-		$wp_item_number = isset($_POST['WP_ITEM_NUMBER']) ? sanitize_text_field(wp_unslash($_POST['WP_ITEM_NUMBER'])) : '';
+		$wp_item_number = isset($post_data['WP_ITEM_NUMBER']) ? sanitize_text_field(wp_unslash($post_data['WP_ITEM_NUMBER'])) : '';
 		$wc_product_id = warriorplus_for_wc()->get_wc_product_by_warriorplus_id($wp_item_number);
 		
 		$this->log_debug('Looking up WC product', array(
@@ -205,167 +356,113 @@ class WarriorPlus_For_WC_IPN {
 		
 		if (!$wc_product_id) {
 			$this->log_debug('Invalid product', $wp_item_number);
+			$this->log->fail($log_id, __('No WooCommerce product has this WarriorPlus Product ID. Set it on the product and retry.', 'warriorplus-for-wc'));
 			// Hook: Invalid product
-			do_action('warriorplus_for_wc_invalid_product', $wp_item_number, $_POST, $variation_id);
-			wp_die('Bad Request', 'Bad Request', array('response' => 400));
+			do_action('warriorplus_for_wc_invalid_product', $wp_item_number, $post_data, $variation_id);
+			return 400;
 		}
 		
 		// Process transaction based on type
-		$transaction_type = isset($_POST['WP_ACTION']) ? sanitize_text_field(wp_unslash($_POST['WP_ACTION'])) : '';
+		$transaction_type = isset($post_data['WP_ACTION']) ? sanitize_text_field(wp_unslash($post_data['WP_ACTION'])) : '';
 		
 		// Hook: Allow filtering of transaction type
-		$transaction_type = apply_filters('warriorplus_for_wc_transaction_type', $transaction_type, $_POST, $variation_id);
+		$transaction_type = apply_filters('warriorplus_for_wc_transaction_type', $transaction_type, $post_data, $variation_id);
+		
+		$transaction_id = sanitize_text_field(wp_unslash($post_data['WP_TXNID']));
 		
 		$this->log_debug('Processing transaction', array(
 			'transaction_type' => $transaction_type,
-			'wc_product_id' => $wc_product_id
+			'transaction_id' => $transaction_id,
+			'wc_product_id' => $wc_product_id,
+			'variation_id' => $variation_id
 		));
 		
 		switch ($transaction_type) {
 			case 'sale':
-				$this->process_sale($wc_product_id, $variation_id);
+				$result = $this->order->process_sale($wc_product_id, $post_data, $variation_id);
 				break;
 			
 			case 'RFND':
-				$this->process_refund($wc_product_id, $variation_id);
+				$result = $this->order->process_refund($transaction_id, $post_data, $variation_id);
 				break;
 			
 			case 'CANCEL-REBILL':
 			case 'subscr_cancelled':
-				$this->process_cancel_rebill($wc_product_id, $variation_id);
+				$result = $this->order->process_cancel_rebill($transaction_id, $post_data, $variation_id);
 				break;
 			
 			case 'UNCANCEL-REBILL':
-				$this->process_uncancel_rebill($wc_product_id, $variation_id);
+				$result = $this->order->process_uncancel_rebill($transaction_id, $post_data, $variation_id);
 				break;
 			
 			default:
 				$this->log_debug('Unknown transaction type', $transaction_type);
+				$this->log->fail($log_id, __('The plugin does not know this type of notification.', 'warriorplus-for-wc'));
 				// Hook: Unknown transaction type
-				do_action('warriorplus_for_wc_unknown_transaction_type', $transaction_type, $wc_product_id, $_POST, $variation_id);
-				wp_die('Bad Request', 'Bad Request', array('response' => 400));
+				do_action('warriorplus_for_wc_unknown_transaction_type', $transaction_type, $wc_product_id, $post_data, $variation_id);
+				return 400;
+		}
+		
+		if (!$result) {
+			$this->log_debug('Processing failed', $transaction_type);
+			$this->log->fail($log_id, $this->order->get_last_message(), $this->find_order_id($post_data));
+			return 500;
 		}
 		
 		// Hook: After IPN processing completes
-		do_action('warriorplus_for_wc_after_ipn_processing', $product_id, $transaction_type, $wc_product_id, $_POST, $variation_id);
+		do_action('warriorplus_for_wc_after_ipn_processing', $product_id, $transaction_type, $wc_product_id, $post_data, $variation_id);
 		
+		$this->log_result($log_id, $transaction_type, $result, $post_data);
 		$this->log_debug('IPN processed successfully');
-		echo 'IPN processed successfully';
-		exit;
 		
-		// phpcs:enable WordPress.Security.NonceVerification.Missing
+		return 200;
 	}
 	
 	/**
-	 * Process sale transaction
+	 * Write the result to the log
 	 *
-	 * @param int $wc_product_id WooCommerce product ID
-	 * @param string|null $variation_id Variation ID (optional)
+	 * The order class also returns something "true" when WooCommerce could not
+	 * make the refund or save the order. The answer to WarriorPlus follows that
+	 * result, but the log must not call it a success.
+	 *
+	 * @param int $log_id Log entry ID
+	 * @param string $transaction_type Transaction type
+	 * @param mixed $result Result from the order class
+	 * @param array $post_data Notification data
 	 */
-	private function process_sale($wc_product_id, $variation_id = null) {
-		// phpcs:disable WordPress.Security.NonceVerification.Missing -- IPN endpoint doesn't use nonces
+	private function log_result($log_id, $transaction_type, $result, $post_data) {
+		$order_id = $transaction_type === 'sale' ? $result->get_id() : $this->find_order_id($post_data);
+		$message = $this->order->get_last_message();
 		
-		$this->log_debug('Processing sale transaction', array(
-			'wc_product_id' => $wc_product_id,
-			'variation_id' => $variation_id
-		));
-		
-		$result = $this->order->process_sale($wc_product_id, $_POST, $variation_id);
-		
-		if (!$result) {
-			$this->log_debug('Sale processing failed');
-			wp_die('Processing failed', 'Error', array('response' => 500));
+		if ($transaction_type === 'sale' && !$order_id) {
+			$this->log->fail($log_id, __('WooCommerce could not save the order.', 'warriorplus-for-wc'));
+			return;
 		}
 		
-		$this->log_debug('Sale processed successfully');
+		if (is_wp_error($result)) {
+			$order = wc_get_order($order_id);
+			
+			if (!$order || $order->get_remaining_refund_amount() > 0) {
+				$this->log->fail($log_id, $result->get_error_message(), $order_id);
+				return;
+			}
+			
+			$message = __('The order was already refunded.', 'warriorplus-for-wc');
+		}
 		
-		// phpcs:enable WordPress.Security.NonceVerification.Missing
+		$this->log->succeed($log_id, $message, $order_id);
 	}
 	
 	/**
-	 * Process refund transaction
+	 * Find the order of a notification
 	 *
-	 * @param int $wc_product_id WooCommerce product ID
-	 * @param string|null $variation_id Variation ID (optional)
+	 * @param array $post_data Notification data
+	 * @return int Order ID, or 0
 	 */
-	private function process_refund($wc_product_id, $variation_id = null) {
-		// phpcs:disable WordPress.Security.NonceVerification.Missing -- IPN endpoint doesn't use nonces
+	private function find_order_id($post_data) {
+		$transaction_id = isset($post_data['WP_TXNID']) ? sanitize_text_field(wp_unslash($post_data['WP_TXNID'])) : '';
+		$order = $transaction_id !== '' ? $this->order->get_order_by_transaction_id($transaction_id) : false;
 		
-		$transaction_id = isset($_POST['WP_TXNID']) ? sanitize_text_field(wp_unslash($_POST['WP_TXNID'])) : '';
-		
-		$this->log_debug('Processing refund transaction', array(
-			'transaction_id' => $transaction_id,
-			'wc_product_id' => $wc_product_id,
-			'variation_id' => $variation_id
-		));
-		
-		$result = $this->order->process_refund($transaction_id, $_POST, $variation_id);
-		
-		if (!$result) {
-			$this->log_debug('Refund processing failed');
-			wp_die('Processing failed', 'Error', array('response' => 500));
-		}
-		
-		$this->log_debug('Refund processed successfully');
-		
-		// phpcs:enable WordPress.Security.NonceVerification.Missing
+		return $order ? $order->get_id() : 0;
 	}
-	
-	/**
-	 * Process cancel rebill transaction
-	 *
-	 * @param int $wc_product_id WooCommerce product ID
-	 * @param string|null $variation_id Variation ID (optional)
-	 */
-	private function process_cancel_rebill($wc_product_id, $variation_id = null) {
-		// phpcs:disable WordPress.Security.NonceVerification.Missing -- IPN endpoint doesn't use nonces
-		
-		$transaction_id = isset($_POST['WP_TXNID']) ? sanitize_text_field(wp_unslash($_POST['WP_TXNID'])) : '';
-		
-		$this->log_debug('Processing cancel rebill transaction', array(
-			'transaction_id' => $transaction_id,
-			'wc_product_id' => $wc_product_id,
-			'variation_id' => $variation_id
-		));
-		
-		$result = $this->order->process_cancel_rebill($transaction_id, $_POST, $variation_id);
-		
-		if (!$result) {
-			$this->log_debug('Cancel rebill processing failed');
-			wp_die('Processing failed', 'Error', array('response' => 500));
-		}
-		
-		$this->log_debug('Cancel rebill processed successfully');
-		
-		// phpcs:enable WordPress.Security.NonceVerification.Missing
-	}
-	
-	/**
-	 * Process uncancel rebill transaction
-	 *
-	 * @param int $wc_product_id WooCommerce product ID
-	 * @param string|null $variation_id Variation ID (optional)
-	 */
-	private function process_uncancel_rebill($wc_product_id, $variation_id = null) {
-		// phpcs:disable WordPress.Security.NonceVerification.Missing -- IPN endpoint doesn't use nonces
-		
-		$transaction_id = isset($_POST['WP_TXNID']) ? sanitize_text_field(wp_unslash($_POST['WP_TXNID'])) : '';
-		
-		$this->log_debug('Processing uncancel rebill transaction', array(
-			'transaction_id' => $transaction_id,
-			'wc_product_id' => $wc_product_id,
-			'variation_id' => $variation_id
-		));
-		
-		$result = $this->order->process_uncancel_rebill($transaction_id, $_POST, $variation_id);
-		
-		if (!$result) {
-			$this->log_debug('Uncancel rebill processing failed');
-			wp_die('Processing failed', 'Error', array('response' => 500));
-		}
-		
-		$this->log_debug('Uncancel rebill processed successfully');
-		
-		// phpcs:enable WordPress.Security.NonceVerification.Missing
-	}
-} 
+}
