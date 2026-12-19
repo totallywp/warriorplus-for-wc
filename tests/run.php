@@ -136,7 +136,9 @@ class WarriorPlus_Log_Tests {
 			'same' => array('10.00', 10.0),
 			'thousands' => array('1,234.50', 1234.5),
 			'missing' => array(null, 10.0),
-			'zero' => array('0.00', 10.0),
+			'zero' => array('0.00', 0.0),
+			'short-zero' => array('0', 0.0),
+			'empty' => array('', 10.0),
 			'negative' => array('-5', 10.0),
 			'text' => array('free', 10.0)
 		);
@@ -341,6 +343,93 @@ class WarriorPlus_Log_Tests {
 		$this->same(200, $this->send('RFND', 'refund'), 'a resent refund answers 200');
 		$this->same('success', $this->last()->status, 'and counts as a success');
 		$this->same($refunds, count(wc_get_order($order->get_id())->get_refunds()), 'without a second refund');
+	}
+	
+	public function test_refund_names_and_matching() {
+		$remaining = function($txn) { return (float) $this->orders($txn)[0]->get_remaining_refund_amount(); };
+		
+		$this->send('sale', 'rf-name');
+		$this->same(200, $this->send('refund', 'rf-name'), 'the name "refund" answers 200');
+		$this->same('refunded', $this->orders('rf-name')[0]->get_status(), 'and refunds the order');
+		$this->same(0.0, $remaining('rf-name'), 'completely');
+		
+		$this->send('sale', 'rf-negative', array('WP_SALE_AMOUNT' => '7.50'));
+		$this->same(200, $this->send('refund', 'rf-negative', array('WP_SALE_AMOUNT' => '-7.50')), 'a negative amount answers 200');
+		$this->same(0.0, $remaining('rf-negative'), 'and refunds the order');
+		
+		foreach (array('WP_SALE', 'WP_SALEID') as $field) {
+			$id = "sale_{$this->run}_$field";
+			$this->send('sale', "rf-$field", array($field => $id));
+			$this->send('sale', "rf-other-$field", array($field => $id . '2'));
+			$this->same(500, $this->send('refund', "rf-x-$field", array($field => strtolower($id))), "$field in other letters does not match");
+			$this->same(200, $this->send('refund', "rf-new-$field", array($field => $id)), "an unknown transaction ID with a known $field answers 200");
+			$this->same('refunded', $this->orders("rf-$field")[0]->get_status(), 'and refunds that order');
+			$this->same($this->orders("rf-$field")[0]->get_id(), (int) $this->last()->order_id, 'which is linked in the log');
+			$this->same('processing', $this->orders("rf-other-$field")[0]->get_status(), 'and leaves another order alone');
+			$this->same(200, $this->send('refund', "rf-new2-$field", array($field => $id)), 'a resent one answers 200');
+			$this->same(1, count($this->orders("rf-$field")[0]->get_refunds()), 'without a second refund');
+		}
+		
+		$refunds = count(wc_get_orders(array('type' => 'shop_order_refund', 'limit' => -1, 'return' => 'ids')));
+		$this->same(500, $this->send('refund', 'x', array('WP_TXNID' => '')), 'a refund without any ID answers 500');
+		$this->same($refunds, count(wc_get_orders(array('type' => 'shop_order_refund', 'limit' => -1, 'return' => 'ids'))), 'and refunds nothing');
+		
+		$this->send('sale', 'rf-refused', array('WP_ITEM_NUMBER' => $this->run . '-rf'));
+		$sale = $this->last();
+		$this->make_product($this->run . '-rf');
+		$this->send('refund', 'rf-refused', array('WP_ITEM_NUMBER' => $this->run . '-rf'));
+		$this->same('warriorplus_refused', $this->code($this->plugin->ipn->retry($sale->id)), 'a sale refunded since cannot be retried');
+	}
+	
+	public function test_subscription_refunds() {
+		$this->send('sale', 'sr');
+		$status = function() { return $this->orders('sr')[0]->get_status(); };
+		$this->same(500, $this->send('subscr_refunded', 'sr', array('WP_SUBSCR_PAYMENT_NUM' => '3', 'WP_SUBSCR_PAYMENT_TXNID' => $this->txn('sr-3'))), 'a refund of the third payment answers 500');
+		$this->check(strpos($this->last()->message, 'later payment') !== false, 'with the reason in the log');
+		$this->same('processing', $status(), 'and leaves the first order alone');
+		$this->same(500, $this->send('subscr_refunded', 'sr'), 'also when the payment is not given');
+		$this->same('processing', $status(), 'and leaves the first order alone');
+		$this->same(200, $this->send('subscr_refunded', 'sr', array('WP_SUBSCR_PAYMENT_NUM' => '1', 'WP_SUBSCR_PAYMENT_AMOUNT' => '10.00', 'WP_SALE_AMOUNT' => '3.00')), 'a refund of the first payment answers 200');
+		$this->same('refunded', $status(), 'and refunds the order');
+		$this->same(10.0, (float) $this->orders('sr')[0]->get_refunds()[0]->get_amount(), 'with the amount of that payment');
+		
+		$this->send('sale', 'sr2');
+		$this->same(200, $this->send('subscr_refunded', 'sr2-x', array('WP_SUBSCR_PAYMENT_TXNID' => $this->txn('sr2'))), 'the ID of the payment is enough');
+		$this->same('refunded', $this->orders('sr2')[0]->get_status(), 'to refund its order');
+	}
+	
+	public function test_free_sale() {
+		$this->same(200, $this->send('sale', 'free', array('WP_SALE_AMOUNT' => '', 'WP_PAYMETHOD' => 'free')), 'a free sale without amount answers 200');
+		$this->same(0.0, (float) $this->orders('free')[0]->get_total(), 'and the order is 0');
+		$this->same('processing', $this->orders('free')[0]->get_status(), 'with the normal status');
+		$this->same(200, $this->send('refund', 'free', array('WP_SALE_AMOUNT' => '0.00')), 'a refund of it answers 200');
+		$this->same('refunded', $this->orders('free')[0]->get_status(), 'and marks the order as refunded');
+		$this->same('success', $this->last()->status, 'and is a success in the log');
+		$this->send('sale', 'free-paid', array('WP_PAYMETHOD' => 'free'));
+		$this->same(10.0, (float) $this->orders('free-paid')[0]->get_total(), 'an amount counts for more than the payment method');
+	}
+	
+	public function test_security_key_is_not_in_orders() {
+		$option = 'warriorplus_for_wc_keys_removed';
+		$this->send('sale', 'key', array('WP_SALEID' => 'key-test'));
+		$order = $this->orders('key')[0];
+		$data = $order->get_meta('_warriorplus_data');
+		$this->check(!isset($data['WP_SECURITYKEY']) && strpos(serialize($order->get_meta_data()), 'test-key') === false, 'a new order does not hold the key');
+		$this->same('key-test', $data['WP_SALEID'], 'but still the other fields');
+		
+		// An order as older versions made it
+		$order->update_meta_data('_warriorplus_data', array_merge(array('WP_SECURITYKEY' => 'test-key'), $data));
+		$order->save();
+		$modified = $this->orders('key')[0]->get_date_modified()->getTimestamp();
+		$before = get_option($option);
+		delete_option($option);
+		$this->plugin->order->remove_stored_security_keys();
+		$order = $this->orders('key')[0];
+		$this->same($data, $order->get_meta('_warriorplus_data'), 'the clean-up removes only the key from an old order');
+		$this->same($modified, $order->get_date_modified()->getTimestamp(), 'without changing its date');
+		$this->same('1', get_option($option), 'and remembers that it is done');
+		$before === false ? delete_option($option) : null;
+		$this->check((bool) has_action(WarriorPlus_For_WC_Log::CLEANUP_HOOK, array($this->plugin->order, 'remove_stored_security_keys')), 'it runs with the daily clean-up');
 	}
 	
 	public function test_refund_that_WooCommerce_refuses() {

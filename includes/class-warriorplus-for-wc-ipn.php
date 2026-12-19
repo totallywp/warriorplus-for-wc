@@ -382,6 +382,8 @@ class WarriorPlus_For_WC_IPN {
 				$result = $this->order->process_sale($wc_product_id, $post_data, $variation_id);
 				break;
 			
+			case 'refund':
+			case 'subscr_refunded':
 			case 'RFND':
 				$result = $this->order->process_refund($transaction_id, $post_data, $variation_id);
 				break;
@@ -461,7 +463,8 @@ class WarriorPlus_For_WC_IPN {
 	 */
 	private function find_order_id($post_data) {
 		$transaction_id = isset($post_data['WP_TXNID']) ? sanitize_text_field(wp_unslash($post_data['WP_TXNID'])) : '';
-		$order = $transaction_id !== '' ? $this->order->get_order_by_transaction_id($transaction_id) : false;
+		$is_sale = isset($post_data['WP_ACTION']) && $post_data['WP_ACTION'] === 'sale';
+		$order = $is_sale ? $this->order->get_order_by_transaction_id($transaction_id) : $this->order->find_order($transaction_id, $post_data);
 		
 		return $order ? $order->get_id() : 0;
 	}

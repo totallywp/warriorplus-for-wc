@@ -219,7 +219,9 @@ class WarriorPlus_For_WC_Log_Table extends WP_List_Table {
 	public function column_type($entry) {
 		$labels = array(
 			'sale' => __('Sale', 'warriorplus-for-wc'),
+			'refund' => __('Refund', 'warriorplus-for-wc'),
 			'RFND' => __('Refund', 'warriorplus-for-wc'),
+			'subscr_refunded' => __('Subscription payment refunded', 'warriorplus-for-wc'),
 			'CANCEL-REBILL' => __('Subscription cancelled', 'warriorplus-for-wc'),
 			'subscr_cancelled' => __('Subscription cancelled', 'warriorplus-for-wc'),
 			'UNCANCEL-REBILL' => __('Subscription reactivated', 'warriorplus-for-wc')
