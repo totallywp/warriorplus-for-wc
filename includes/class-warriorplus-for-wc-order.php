@@ -206,6 +206,10 @@ class WarriorPlus_For_WC_Order {
 		$order->calculate_totals();
 		if ($sale_amount !== null) {
 			$this->apply_sale_amount($order, $sale_amount);
+			$order->set_currency($this->get_sale_currency($post_data));
+		} else {
+			// The product price is in the currency of the shop
+			$order->set_currency(get_woocommerce_currency());
 		}
 		$order->set_payment_method('warriorplus');
 		$order->set_payment_method_title('WarriorPlus');
@@ -339,6 +343,21 @@ class WarriorPlus_For_WC_Order {
 		}
 		
 		return is_numeric($value) ? floatval($value) : 0.0;
+	}
+	
+	/**
+	 * Get the currency of the amount WarriorPlus sent
+	 *
+	 * WarriorPlus documents WP_SALE_CURRENCY as "currently always USD", so that is
+	 * also the currency when the field is missing or not a known currency.
+	 *
+	 * @param array $post_data IPN POST data
+	 * @return string Currency code
+	 */
+	private function get_sale_currency($post_data) {
+		$currency = isset($post_data['WP_SALE_CURRENCY']) ? strtoupper(trim(sanitize_text_field(wp_unslash($post_data['WP_SALE_CURRENCY'])))) : '';
+		
+		return array_key_exists($currency, get_woocommerce_currencies()) ? $currency : 'USD';
 	}
 	
 	/**

@@ -153,6 +153,36 @@ class WarriorPlus_Log_Tests {
 		}
 	}
 	
+	public function test_sale_currency() {
+		$shop = function() { return 'EUR'; };
+		add_filter('woocommerce_currency', $shop, PHP_INT_MAX);
+		try {
+			// name => changes to the notification, expected currency
+			$cases = array(
+				'none' => array(array(), 'USD'),
+				'usd' => array(array('WP_SALE_CURRENCY' => 'USD'), 'USD'),
+				'lowercase' => array(array('WP_SALE_CURRENCY' => 'gbp'), 'GBP'),
+				'unknown' => array(array('WP_SALE_CURRENCY' => 'nonsense'), 'USD'),
+				'no-amount' => array(array('WP_SALE_AMOUNT' => null, 'WP_SALE_CURRENCY' => 'USD'), 'EUR')
+			);
+			foreach ($cases as $name => $case) {
+				$this->same(200, $this->send('sale', "currency-$name", $case[0]), "$name: answers 200");
+				$this->same($case[1], $this->orders("currency-$name")[0]->get_currency(), "$name: the order is in {$case[1]}");
+			}
+			$this->same(10.0, (float) $this->orders('currency-usd')[0]->get_total(), 'the amount is not converted');
+			
+			$this->send('RFND', 'currency-usd');
+			$this->same('USD', $this->orders('currency-usd')[0]->get_refunds()[0]->get_currency(), 'a refund is in the currency of the order');
+			
+			$this->send('sale', 'currency-retry', array('WP_ITEM_NUMBER' => $this->run . '-currency', 'WP_SALE_CURRENCY' => 'GBP'));
+			$this->make_product($this->run . '-currency');
+			$this->same(true, $this->plugin->ipn->retry($this->last()->id), 'a retry works');
+			$this->same('GBP', $this->orders('currency-retry')[0]->get_currency(), 'and remembers the currency');
+		} finally {
+			remove_filter('woocommerce_currency', $shop, PHP_INT_MAX);
+		}
+	}
+	
 	public function test_sale_amount_with_tax() {
 		$rate = array('rate' => 21.0, 'label' => 'Test tax', 'shipping' => 'no', 'compound' => 'no');
 		$rates = array();

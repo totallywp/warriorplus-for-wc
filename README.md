@@ -208,7 +208,7 @@ Look at **WooCommerce → WarriorPlus log** first: it gives the reason. Then:
 
 The plugin validates that the sale amount is within 50% of the product price. Ensure your WarriorPlus and WooCommerce prices align.
 
-The order total is the amount WarriorPlus sent (`WP_SALE_AMOUNT`), including any tax your shop charges. The plugin does not convert currencies: the amount is booked in your shop's currency. If the amount is missing, zero or not a number, the WooCommerce product price is used.
+The order total is the amount WarriorPlus sent (`WP_SALE_AMOUNT`), including any tax your shop charges. The order is saved in the currency WarriorPlus sent (`WP_SALE_CURRENCY`), or in US dollars if it sent none. Nothing is converted, so if your shop uses another currency, keep in mind that WooCommerce's sales reports add up the amounts of all orders without looking at their currency. If the amount is missing, zero or not a number, the WooCommerce product price is used, in your shop's currency.
 
 ### Rate limiting
 
@@ -235,10 +235,11 @@ They use made-up data, block all e-mail and HTTP requests, and remove what they 
 
 ## Changelog
 
-### Unreleased
+### 1.3.0
 - Added a log of WarriorPlus notifications, with retry (WooCommerce → WarriorPlus log)
 - Notifications for the same transaction that arrive at the same moment no longer make two orders
 - Orders now get the amount paid at WarriorPlus, instead of the WooCommerce product price
+- Orders are saved in the currency of the WarriorPlus sale (US dollars), also when the shop uses another currency
 
 ### 1.2.2
 - Version bump
