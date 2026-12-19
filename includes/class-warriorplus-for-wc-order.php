@@ -64,9 +64,10 @@ class WarriorPlus_For_WC_Order {
 	 * @param int $wc_product_id WooCommerce product ID
 	 * @param array $post_data IPN POST data
 	 * @param string|null $variation_id Variation ID (optional)
+	 * @param bool $is_renewal Whether this is a later payment of a subscription
 	 * @return WC_Order|false Order object or false on failure
 	 */
-	public function process_sale($wc_product_id, $post_data, $variation_id = null) {
+	public function process_sale($wc_product_id, $post_data, $variation_id = null, $is_renewal = false) {
 		$this->last_message = '';
 		$unfinished_order = null;
 
@@ -78,6 +79,9 @@ class WarriorPlus_For_WC_Order {
 		// Note: WarriorPlus_For_WC_IPN holds a lock on the transaction ID around this check and the creation below.
 		if (!empty($wp_txnid)) {
 			$existing_order = $this->get_order_by_transaction_id($wp_txnid);
+			if (!$existing_order && self::get_field($post_data, 'WP_ACTION') === 'sale') {
+				$existing_order = $this->find_order_made_by_subscription($post_data);
+			}
 			if ($existing_order && $existing_order->get_meta('_warriorplus_unfinished')) {
 				// An earlier attempt stopped halfway: finish that order instead of making a second one
 				$unfinished_order = $existing_order;
@@ -171,7 +175,7 @@ class WarriorPlus_For_WC_Order {
 			$order = $unfinished_order;
 			$order->remove_order_items();
 		} else {
-			$order = $this->create_order($user_id, $order_status, $wp_txnid);
+			$order = $this->create_order($user_id, $order_status, $wp_txnid, $is_renewal);
 		}
 		
 		if (is_wp_error($order)) {
@@ -284,6 +288,9 @@ class WarriorPlus_For_WC_Order {
 			}
 		}
 		
+		// Hook: The order has everything but its final save. Used to connect it to a subscription.
+		do_action('warriorplus_for_wc_order_ready', $order, $product_for_order, $post_data, $variation_id);
+		
 		// From here on the order is complete: a later attempt must leave it alone
 		$order->delete_meta_data('_warriorplus_unfinished');
 		$order->save();
@@ -306,6 +313,19 @@ class WarriorPlus_For_WC_Order {
 	}
 	
 	/**
+	 * Find the order when a subscription notification reported this same sale first
+	 *
+	 * @param array $post_data IPN POST data
+	 * @return WC_Order|false
+	 */
+	private function find_order_made_by_subscription($post_data) {
+		$order = $this->find_first_order('', $post_data);
+		$data = $order ? $order->get_meta('_warriorplus_data') : array();
+		
+		return isset($data['WP_ACTION']) && strpos($data['WP_ACTION'], 'subscr_') === 0 ? $order : false;
+	}
+	
+	/**
 	 * Create the order, with its transaction ID in the very first save
 	 *
 	 * If processing stops before the order is complete, the next attempt finds it
@@ -314,13 +334,17 @@ class WarriorPlus_For_WC_Order {
 	 * @param int $user_id User ID
 	 * @param string $order_status Order status
 	 * @param string $wp_txnid WarriorPlus transaction ID
+	 * @param bool $is_renewal Whether this is a later payment of a subscription
 	 * @return WC_Order|WP_Error
 	 */
-	private function create_order($user_id, $order_status, $wp_txnid) {
-		$mark_order = function($order) use (&$mark_order, $wp_txnid) {
+	private function create_order($user_id, $order_status, $wp_txnid, $is_renewal) {
+		$mark_order = function($order) use (&$mark_order, $wp_txnid, $is_renewal) {
 			remove_action('woocommerce_before_order_object_save', $mark_order, 1);
 			$order->update_meta_data('_warriorplus_txn_id', $wp_txnid);
 			$order->update_meta_data('_warriorplus_unfinished', '1');
+			if ($is_renewal) {
+				$order->update_meta_data('_warriorplus_renewal', '1');
+			}
 		};
 		
 		add_action('woocommerce_before_order_object_save', $mark_order, 1);
@@ -436,7 +460,7 @@ class WarriorPlus_For_WC_Order {
 		$this->last_message = __('No order was found for this transaction.', 'warriorplus-for-wc');
 
 		if ($order && $this->is_other_payment($order, $post_data)) {
-			$this->last_message = __('This refund is for a later payment of a subscription. The plugin makes no order for those, so nothing was changed.', 'warriorplus-for-wc');
+			$this->last_message = __('This is about another payment of the subscription, and there is no order for that payment. Nothing was changed.', 'warriorplus-for-wc');
 			$order = false;
 		}
 
@@ -463,7 +487,7 @@ class WarriorPlus_For_WC_Order {
 			return true;
 		}
 
-		$amount_field = $this->get_field($post_data, 'WP_ACTION') === 'subscr_refunded' && !empty($post_data['WP_SUBSCR_PAYMENT_AMOUNT']) ? 'WP_SUBSCR_PAYMENT_AMOUNT' : 'WP_SALE_AMOUNT';
+		$amount_field = self::get_field($post_data, 'WP_ACTION') === 'subscr_refunded' && !empty($post_data['WP_SUBSCR_PAYMENT_AMOUNT']) ? 'WP_SUBSCR_PAYMENT_AMOUNT' : 'WP_SALE_AMOUNT';
 
 		if (isset($post_data[$amount_field]) && !empty($post_data[$amount_field])) {
 			// WarriorPlus does not document whether the amount of a refund is negative
@@ -532,19 +556,23 @@ class WarriorPlus_For_WC_Order {
 		// Find subscription with this transaction ID
 		// Note: This assumes you're using WooCommerce Subscriptions
 		if (class_exists('WC_Subscriptions_Manager')) {
-			$order = $this->get_order_by_transaction_id($transaction_id);
+			$order = $this->find_order($transaction_id, $post_data);
 
 			if ($order) {
 				// Hook: Order found for cancel rebill
 				do_action('warriorplus_for_wc_cancel_rebill_order_found', $order, $transaction_id, $post_data, $variation_id);
 				
-				$subscriptions = wcs_get_subscriptions_for_order($order->get_id());
+				$subscriptions = wcs_get_subscriptions_for_order($order->get_id(), array('order_type' => array('parent', 'switch', 'renewal')));
 				
 				if (empty($subscriptions)) {
 					$this->last_message = __('The order has no subscription, so nothing was changed.', 'warriorplus-for-wc');
 				}
 				
 				foreach ($subscriptions as $subscription) {
+					if ($subscription->has_status(array('cancelled', 'expired'))) {
+						continue; // It has already ended
+					}
+					
 					$subscription->update_status('cancelled', 'WarriorPlus subscription cancelled - Transaction: ' . $transaction_id);
 					
 					// Hook: After subscription cancelled
@@ -587,13 +615,13 @@ class WarriorPlus_For_WC_Order {
 		
 		// Find subscription with this transaction ID
 		if (class_exists('WC_Subscriptions_Manager')) {
-			$order = $this->get_order_by_transaction_id($transaction_id);
+			$order = $this->find_order($transaction_id, $post_data);
 
 			if ($order) {
 				// Hook: Order found for uncancel rebill
 				do_action('warriorplus_for_wc_uncancel_rebill_order_found', $order, $transaction_id, $post_data, $variation_id);
 				
-				$subscriptions = wcs_get_subscriptions_for_order($order->get_id());
+				$subscriptions = wcs_get_subscriptions_for_order($order->get_id(), array('order_type' => array('parent', 'switch', 'renewal')));
 				
 				if (empty($subscriptions)) {
 					$this->last_message = __('The order has no subscription, so nothing was changed.', 'warriorplus-for-wc');
@@ -662,67 +690,120 @@ class WarriorPlus_For_WC_Order {
 	}
 
 	/**
-	 * Find the order a notification about an earlier sale belongs to
-	 *
-	 * WarriorPlus does not document which transaction ID such a notification has,
-	 * so WarriorPlus's own ID of the sale is tried as well.
+	 * Find the order a notification about an earlier payment belongs to
 	 *
 	 * @param string $transaction_id WarriorPlus transaction ID
 	 * @param array $post_data IPN POST data
 	 * @return WC_Order|false Order object or false if not found
 	 */
 	public function find_order($transaction_id, $post_data) {
-		$order = $this->get_order_by_transaction_id($this->get_field($post_data, 'WP_SUBSCR_PAYMENT_TXNID'));
+		$order = $this->get_order_by_transaction_id(self::get_payment_id($post_data));
 		
 		if (!$order) {
 			$order = $this->get_order_by_transaction_id($transaction_id);
 		}
 		
-		foreach (array('WP_SALE', 'WP_SALEID') as $field) {
-			$value = $this->get_field($post_data, $field);
+		return $order ? $order : $this->find_first_order('', $post_data);
+	}
+
+	/**
+	 * Find the order of the sale itself, not of a later payment of a subscription
+	 *
+	 * WarriorPlus does not document which transaction ID its later notifications have,
+	 * so its own IDs of the subscription and the sale are tried as well.
+	 *
+	 * @param string $transaction_id WarriorPlus transaction ID
+	 * @param array $post_data IPN POST data
+	 * @return WC_Order|false Order object or false if not found
+	 */
+	public function find_first_order($transaction_id, $post_data) {
+		$order = $this->get_order_by_transaction_id($transaction_id);
+		
+		if ($order && !$order->get_meta('_warriorplus_renewal')) {
+			return $order;
+		}
+		
+		foreach (array('WP_SUBSCR_ID', 'WP_SALE', 'WP_SALEID') as $field) {
+			$value = self::get_field($post_data, $field);
 			
-			if ($order || $value === '') {
+			if ($value === '') {
 				continue;
 			}
 			
-			// The ID is part of the stored notification, which is a serialized array
+			// The ID is part of the stored notification, which is a serialized array.
+			// Oldest first: the orders of later payments have the same IDs.
 			$orders = wc_get_orders(array(
 				'meta_key' => '_warriorplus_data', // phpcs:ignore WordPress.DB.SlowDBQuery.slow_db_query_meta_key
 				'meta_value' => serialize($field) . serialize($value), // phpcs:ignore
 				'meta_compare' => 'LIKE',
 				'type' => 'shop_order',
+				'orderby' => 'ID',
+				'order' => 'ASC',
 				'limit' => 5
 			));
 			
 			foreach ($orders as $candidate) {
 				$data = $candidate->get_meta('_warriorplus_data');
-				if (is_array($data) && isset($data[$field]) && $data[$field] === $value) {
-					$order = $candidate;
-					break;
+				if (is_array($data) && isset($data[$field]) && $data[$field] === $value && !$candidate->get_meta('_warriorplus_renewal')) {
+					return $candidate;
 				}
 			}
 		}
 		
-		return $order;
+		return false;
 	}
 
 	/**
-	 * Whether a refund is for another payment of a subscription than the one of this order
+	 * Whether a notification is about another payment of a subscription than the one of this order
 	 *
-	 * @param WC_Order $order Order of the sale
+	 * @param WC_Order $order Order that was found
 	 * @param array $post_data IPN POST data
 	 * @return bool
 	 */
-	private function is_other_payment($order, $post_data) {
-		$payment_txnid = $this->get_field($post_data, 'WP_SUBSCR_PAYMENT_TXNID');
-		$payment_number = (int) $this->get_field($post_data, 'WP_SUBSCR_PAYMENT_NUM');
+	public function is_other_payment($order, $post_data) {
+		$payment_txnid = self::get_field($post_data, 'WP_SUBSCR_PAYMENT_TXNID');
+		$payment_number = (int) self::get_field($post_data, 'WP_SUBSCR_PAYMENT_NUM');
 		
-		if ($payment_txnid !== '' && $payment_txnid === (string) $order->get_meta('_warriorplus_txn_id')) {
+		if (($payment_txnid !== '' || $payment_number > 1) && $this->has_payment_id($order, self::get_payment_id($post_data))) {
 			return false;
 		}
 		
 		// Without a payment number a subscription refund could be for any payment
-		return $payment_number > 1 || ($payment_number < 1 && $this->get_field($post_data, 'WP_ACTION') === 'subscr_refunded');
+		return $payment_number > 1 || ($payment_number < 1 && self::get_field($post_data, 'WP_ACTION') === 'subscr_refunded');
+	}
+
+	/**
+	 * Whether an order was made for a payment
+	 *
+	 * @param WC_Order $order Order
+	 * @param string $payment_id ID of the payment
+	 * @return bool
+	 */
+	public function has_payment_id($order, $payment_id) {
+		$data = $order->get_meta('_warriorplus_data');
+		
+		return $payment_id !== '' && (
+			$payment_id === (string) $order->get_meta('_warriorplus_txn_id')
+			|| (is_array($data) && isset($data['WP_SUBSCR_PAYMENT_TXNID']) && $payment_id === $data['WP_SUBSCR_PAYMENT_TXNID'])
+		);
+	}
+
+	/**
+	 * Get the ID of the payment a notification is about
+	 *
+	 * @param array $post_data IPN POST data
+	 * @return string Empty when the notification has no transaction ID
+	 */
+	public static function get_payment_id($post_data) {
+		$payment_txnid = self::get_field($post_data, 'WP_SUBSCR_PAYMENT_TXNID');
+		$transaction_id = self::get_field($post_data, 'WP_TXNID');
+		$payment_number = (int) self::get_field($post_data, 'WP_SUBSCR_PAYMENT_NUM');
+		
+		if ($payment_txnid !== '') {
+			return $payment_txnid;
+		}
+		
+		return $transaction_id !== '' && $payment_number > 1 ? $transaction_id . '#' . $payment_number : $transaction_id;
 	}
 
 	/**
@@ -732,7 +813,7 @@ class WarriorPlus_For_WC_Order {
 	 * @param string $field Field name
 	 * @return string Empty when it was not sent
 	 */
-	private function get_field($post_data, $field) {
+	public static function get_field($post_data, $field) {
 		return isset($post_data[$field]) ? sanitize_text_field(wp_unslash($post_data[$field])) : '';
 	}
 

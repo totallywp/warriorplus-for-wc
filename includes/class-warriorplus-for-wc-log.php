@@ -190,7 +190,7 @@ class WarriorPlus_For_WC_Log {
 			'status' => self::PROCESSING,
 			'verified' => $verified ? 1 : 0,
 			'type' => $this->shorten($payload, 'WP_ACTION', 50),
-			'txn_id' => $this->shorten($payload, 'WP_TXNID', 191),
+			'txn_id' => mb_substr($this->get_subject_id($payload), 0, 191),
 			'item_number' => $this->shorten($payload, 'WP_ITEM_NUMBER', 191),
 			'product_id' => absint($product_id),
 			'variation_id' => absint($variation_id),
@@ -401,14 +401,12 @@ class WarriorPlus_For_WC_Log {
 			return __('It arrived before a security key was set, so nothing proves that WarriorPlus sent it.', 'warriorplus-for-wc');
 		}
 		
-		if ($entry->type === 'sale' && $this->has_other($entry, array('refund', 'RFND'), 0)) {
-			return __('WarriorPlus has also reported a refund for this sale.', 'warriorplus-for-wc');
+		if ($entry->type === 'sale' && $this->has_other($entry, array('refund', 'RFND', 'dispute'), 0)) {
+			return __('WarriorPlus has also reported a refund or dispute for this sale.', 'warriorplus-for-wc');
 		}
 		
-		$opposites = $this->is_cancel($entry->type) ? array('UNCANCEL-REBILL') : array('CANCEL-REBILL', 'subscr_cancelled');
-		
-		if ($this->is_subscription_change($entry->type) && $this->has_other($entry, $opposites, (int) $entry->id)) {
-			return __('A newer notification says the opposite about this subscription.', 'warriorplus-for-wc');
+		if ($this->is_subscription_change($entry->type) && $this->has_other($entry, $this->other_changes($entry->type), (int) $entry->id)) {
+			return __('A newer notification has changed this subscription in another way.', 'warriorplus-for-wc');
 		}
 		
 		return '';
@@ -666,6 +664,7 @@ class WarriorPlus_For_WC_Log {
 			'WP_SALE',
 			'WP_SALEID',
 			'WP_PAYMETHOD',
+			'WP_SUBSCR_ID',
 			'WP_SUBSCR_PAYMENT_NUM',
 			'WP_SUBSCR_PAYMENT_AMOUNT',
 			'WP_SUBSCR_PAYMENT_TXNID',
@@ -750,7 +749,7 @@ class WarriorPlus_For_WC_Log {
 		
 		foreach ($others as $other) {
 			$is_copy = $other->item_number === $entry->item_number
-				&& ($other->type === $entry->type || ($this->is_cancel($other->type) && $this->is_cancel($entry->type)));
+				&& ($other->type === $entry->type || ($this->is_subscription_change($other->type) && !in_array($other->type, $this->other_changes($entry->type), true)));
 			$is_outdated = $this->is_subscription_change($other->type)
 				&& $this->is_subscription_change($entry->type)
 				&& (int) $other->id < (int) $entry->id;
@@ -783,23 +782,68 @@ class WarriorPlus_For_WC_Log {
 	}
 	
 	/**
-	 * Whether a type cancels a subscription
+	 * Get the ID that tells apart what a notification is about: one payment, or the sale
 	 *
-	 * @param string $type Notification type
-	 * @return bool
+	 * @param array $payload Stored fields
+	 * @return string
 	 */
-	private function is_cancel($type) {
-		return in_array($type, array('CANCEL-REBILL', 'subscr_cancelled'), true);
+	private function get_subject_id($payload) {
+		$payload = wp_slash($payload);
+		$type = WarriorPlus_For_WC_Order::get_field($payload, 'WP_ACTION');
+		$id = WarriorPlus_For_WC_Order::get_field($payload, 'WP_TXNID');
+		
+		// Payments of one subscription can share a transaction ID
+		if (in_array($type, array('subscr_completed', 'subscr_refunded', 'subscr_failed_invalid', 'subscr_failed_declined'), true)) {
+			$id = WarriorPlus_For_WC_Order::get_payment_id($payload);
+		}
+		
+		foreach (array('WP_SUBSCR_ID', 'WP_SALE', 'WP_SALEID') as $field) {
+			$id = $id !== '' ? $id : WarriorPlus_For_WC_Order::get_field($payload, $field);
+		}
+		
+		return $id;
 	}
 	
 	/**
-	 * Whether a type cancels or reactivates a subscription
+	 * Names of the notifications that change a subscription, per new status
+	 *
+	 * @return array
+	 */
+	private function subscription_changes() {
+		return array(
+			'cancelled' => array('CANCEL-REBILL', 'subscr_cancelled'),
+			'active' => array('UNCANCEL-REBILL', 'subscr_reactivated'),
+			'on-hold' => array('subscr_suspended'),
+			'expired' => array('subscr_ended')
+		);
+	}
+	
+	/**
+	 * Names of the notifications that give a subscription another status than this one
+	 *
+	 * @param string $type Notification type
+	 * @return array
+	 */
+	private function other_changes($type) {
+		$others = array();
+		
+		foreach ($this->subscription_changes() as $types) {
+			if (!in_array($type, $types, true)) {
+				$others = array_merge($others, $types);
+			}
+		}
+		
+		return $others;
+	}
+	
+	/**
+	 * Whether a type changes the status of a subscription
 	 *
 	 * @param string $type Notification type
 	 * @return bool
 	 */
 	private function is_subscription_change($type) {
-		return $type === 'UNCANCEL-REBILL' || $this->is_cancel($type);
+		return in_array($type, array_merge(...array_values($this->subscription_changes())), true);
 	}
 	
 	/**
@@ -850,7 +894,11 @@ class WarriorPlus_For_WC_Log {
 	private function lock_name($post_data) {
 		global $wpdb;
 		
-		$transaction_id = isset($post_data['WP_TXNID']) ? sanitize_text_field(wp_unslash($post_data['WP_TXNID'])) : '';
+		// All notifications about one sale share its ID, while their transaction IDs can differ
+		$transaction_id = '';
+		foreach (array('WP_SALE', 'WP_SALEID', 'WP_TXNID', 'WP_SUBSCR_ID', 'WP_SUBSCR_PAYMENT_TXNID') as $field) {
+			$transaction_id = $transaction_id !== '' ? $transaction_id : WarriorPlus_For_WC_Order::get_field($post_data, $field);
+		}
 		
 		// The lock is shared by the whole database server, hence the database name and prefix
 		return $transaction_id === '' ? '' : 'wpwc_' . md5(DB_NAME . '|' . $wpdb->prefix . '|' . strtolower($transaction_id));
