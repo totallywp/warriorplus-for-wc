@@ -179,32 +179,38 @@ class WarriorPlus_For_WC_Order {
 		$order->add_product($product_for_order, 1);
 
 		// Set order amount from WarriorPlus with validation
+		$sale_amount = null;
 		if (isset($post_data['WP_SALE_AMOUNT']) && !empty($post_data['WP_SALE_AMOUNT'])) {
-			$sale_amount = floatval($post_data['WP_SALE_AMOUNT']);
+			$sale_amount = $this->parse_amount($post_data['WP_SALE_AMOUNT']);
 			$product_price = floatval($product_for_order->get_price());
 
 			// Validate the sale amount is positive
 			if ($sale_amount <= 0) {
 				do_action('warriorplus_for_wc_invalid_sale_amount', $sale_amount, $product_price, $order, $post_data, $variation_id);
 				// Use product price as fallback for invalid amounts
-				$sale_amount = $product_price;
+				$sale_amount = null;
 			}
 
 			// Check for significant price discrepancy (more than 50% difference)
 			// This allows for discounts, fees, and currency variations while catching obvious errors
 			$tolerance = apply_filters('warriorplus_for_wc_price_tolerance', 0.50);
-			if ($product_price > 0) {
+			if ($sale_amount !== null && $product_price > 0) {
 				$price_ratio = $sale_amount / $product_price;
 				if ($price_ratio < (1 - $tolerance) || $price_ratio > (1 + $tolerance)) {
 					// Log the discrepancy for review but still process the order
 					do_action('warriorplus_for_wc_price_mismatch', $sale_amount, $product_price, $order, $post_data, $variation_id);
 				}
 			}
-
-			$order->set_total($sale_amount);
 		}
 
 		$order->calculate_totals();
+		if ($sale_amount !== null) {
+			$this->apply_sale_amount($order, $sale_amount);
+			$order->set_currency($this->get_sale_currency($post_data));
+		} else {
+			// The product price is in the currency of the shop
+			$order->set_currency(get_woocommerce_currency());
+		}
 		$order->set_payment_method('warriorplus');
 		$order->set_payment_method_title('WarriorPlus');
 		$order->set_billing_first_name($customer_data['first_name']);
@@ -324,6 +330,69 @@ class WarriorPlus_For_WC_Order {
 	}
 	
 	/**
+	 * Read an amount sent by WarriorPlus
+	 *
+	 * @param mixed $value Amount as sent, such as "7.50" or "1,234.50"
+	 * @return float The amount, or 0 when it is not a number
+	 */
+	private function parse_amount($value) {
+		$value = trim(sanitize_text_field(wp_unslash($value)));
+		
+		if (preg_match('/^\d{1,3}(,\d{3})+(\.\d+)?$/', $value)) {
+			$value = str_replace(',', '', $value);
+		}
+		
+		return is_numeric($value) ? floatval($value) : 0.0;
+	}
+	
+	/**
+	 * Get the currency of the amount WarriorPlus sent
+	 *
+	 * WarriorPlus documents WP_SALE_CURRENCY as "currently always USD", so that is
+	 * also the currency when the field is missing or not a known currency.
+	 *
+	 * @param array $post_data IPN POST data
+	 * @return string Currency code
+	 */
+	private function get_sale_currency($post_data) {
+		$currency = isset($post_data['WP_SALE_CURRENCY']) ? strtoupper(trim(sanitize_text_field(wp_unslash($post_data['WP_SALE_CURRENCY'])))) : '';
+		
+		return array_key_exists($currency, get_woocommerce_currencies()) ? $currency : 'USD';
+	}
+	
+	/**
+	 * Make the order total what the customer paid at WarriorPlus
+	 *
+	 * The amount goes on the product line, because WooCommerce works out the total
+	 * from the lines. If the shop charges tax, the amount includes that tax.
+	 *
+	 * @param WC_Order $order Order with one product, with its totals calculated
+	 * @param float $sale_amount Amount paid
+	 */
+	private function apply_sale_amount($order, $sale_amount) {
+		$sale_amount = round($sale_amount, wc_get_price_decimals());
+		
+		$rates = array();
+		foreach ($order->get_taxes() as $tax) {
+			$rates[$tax->get_rate_id()] = array(
+				'rate' => floatval(WC_Tax::get_rate_percent($tax->get_rate_id())),
+				'compound' => WC_Tax::is_compound($tax->get_rate_id()) ? 'yes' : 'no'
+			);
+		}
+		$net_amount = $sale_amount - array_sum(WC_Tax::calc_inclusive_tax($sale_amount, $rates));
+		
+		foreach ($order->get_items() as $item) {
+			$item->set_subtotal($net_amount);
+			$item->set_total($net_amount);
+		}
+		
+		$order->calculate_totals();
+		
+		// Rounding of the tax can leave a difference of a cent
+		$order->set_total($sale_amount);
+	}
+	
+	/**
 	 * Process refund transaction
 	 *
 	 * @param string $transaction_id Transaction ID
@@ -360,7 +429,7 @@ class WarriorPlus_For_WC_Order {
 		$refund_amount = $order_total; // Default to full refund
 
 		if (isset($post_data['WP_SALE_AMOUNT']) && !empty($post_data['WP_SALE_AMOUNT'])) {
-			$requested_amount = floatval($post_data['WP_SALE_AMOUNT']);
+			$requested_amount = $this->parse_amount($post_data['WP_SALE_AMOUNT']);
 
 			// Validate refund amount is positive and doesn't exceed order total
 			if ($requested_amount <= 0) {

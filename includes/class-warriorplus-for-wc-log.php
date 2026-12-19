@@ -661,6 +661,7 @@ class WarriorPlus_For_WC_Log {
 			'WP_TXNID',
 			'WP_ITEM_NUMBER',
 			'WP_SALE_AMOUNT',
+			'WP_SALE_CURRENCY',
 			'WP_BUYER_NAME',
 			'WP_BUYER_EMAIL',
 			'WP_BUYER_ADDRESS1',

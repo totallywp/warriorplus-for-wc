@@ -127,6 +127,104 @@ class WarriorPlus_Log_Tests {
 		$this->check(strpos($this->last()->message, 'already existed') !== false, 'and the log says so');
 	}
 	
+	public function test_sale_amount() {
+		// name => amount sent, expected total (the product costs 10)
+		$cases = array(
+			'discount' => array('7.50', 7.5),
+			'higher' => array('12.34', 12.34),
+			'far-off' => array('2.00', 2.0),
+			'same' => array('10.00', 10.0),
+			'thousands' => array('1,234.50', 1234.5),
+			'missing' => array(null, 10.0),
+			'zero' => array('0.00', 10.0),
+			'negative' => array('-5', 10.0),
+			'text' => array('free', 10.0)
+		);
+		foreach ($cases as $name => $case) {
+			$this->same(200, $this->send('sale', "amount-$name", array('WP_SALE_AMOUNT' => $case[0])), "$name amount answers 200");
+			$this->check_amount("amount-$name", $case[1], 0);
+		}
+		
+		foreach (array('discount', 'thousands') as $name) {
+			$this->send('RFND', "amount-$name", array('WP_SALE_AMOUNT' => $cases[$name][0]));
+			$order = $this->orders("amount-$name")[0];
+			$this->same($cases[$name][1], (float) $order->get_refunds()[0]->get_amount(), "$name: the same amount is refunded");
+			$this->same('refunded', $order->get_status(), 'and the order is refunded');
+		}
+	}
+	
+	public function test_sale_currency() {
+		$shop = function() { return 'EUR'; };
+		add_filter('woocommerce_currency', $shop, PHP_INT_MAX);
+		try {
+			// name => changes to the notification, expected currency
+			$cases = array(
+				'none' => array(array(), 'USD'),
+				'usd' => array(array('WP_SALE_CURRENCY' => 'USD'), 'USD'),
+				'lowercase' => array(array('WP_SALE_CURRENCY' => 'gbp'), 'GBP'),
+				'unknown' => array(array('WP_SALE_CURRENCY' => 'nonsense'), 'USD'),
+				'no-amount' => array(array('WP_SALE_AMOUNT' => null, 'WP_SALE_CURRENCY' => 'USD'), 'EUR')
+			);
+			foreach ($cases as $name => $case) {
+				$this->same(200, $this->send('sale', "currency-$name", $case[0]), "$name: answers 200");
+				$this->same($case[1], $this->orders("currency-$name")[0]->get_currency(), "$name: the order is in {$case[1]}");
+			}
+			$this->same(10.0, (float) $this->orders('currency-usd')[0]->get_total(), 'the amount is not converted');
+			
+			$this->send('RFND', 'currency-usd');
+			$this->same('USD', $this->orders('currency-usd')[0]->get_refunds()[0]->get_currency(), 'a refund is in the currency of the order');
+			
+			$this->send('sale', 'currency-retry', array('WP_ITEM_NUMBER' => $this->run . '-currency', 'WP_SALE_CURRENCY' => 'GBP'));
+			$this->make_product($this->run . '-currency');
+			$this->same(true, $this->plugin->ipn->retry($this->last()->id), 'a retry works');
+			$this->same('GBP', $this->orders('currency-retry')[0]->get_currency(), 'and remembers the currency');
+		} finally {
+			remove_filter('woocommerce_currency', $shop, PHP_INT_MAX);
+		}
+	}
+	
+	public function test_sale_amount_with_tax() {
+		$rate = array('rate' => 21.0, 'label' => 'Test tax', 'shipping' => 'no', 'compound' => 'no');
+		$rates = array();
+		$find = function() use (&$rates) { return $rates; };
+		$percent = function($percent, $id) use (&$rates) { return isset($rates[$id]) ? $rates[$id]['rate'] . '%' : $percent; };
+		$compound = function($is_compound, $id) use (&$rates) { return isset($rates[$id]) ? $rates[$id]['compound'] === 'yes' : $is_compound; };
+		$yes = function() { return 'yes'; };
+		$no = function() { return 'no'; };
+		add_filter('pre_option_woocommerce_calc_taxes', $yes);
+		add_filter('woocommerce_find_rates', $find);
+		add_filter('woocommerce_rate_percent', $percent, 10, 2);
+		add_filter('woocommerce_rate_compound', $compound, 10, 2);
+		
+		try {
+			foreach (array('with' => $yes, 'without' => $no) as $name => $included) {
+				add_filter('pre_option_woocommerce_prices_include_tax', $included);
+				$rates = array(999991 => $rate);
+				$this->send('sale', "tax-$name", array('WP_SALE_AMOUNT' => '7.50'));
+				$this->check_amount("tax-$name", 7.5, 1.3);
+				$rates = array(999991 => $rate, 999992 => array('rate' => 5.0, 'compound' => 'yes') + $rate);
+				$this->send('sale', "two-taxes-$name", array('WP_SALE_AMOUNT' => '7.50'));
+				$this->check_amount("two-taxes-$name", 7.5, 1.6);
+				remove_filter('pre_option_woocommerce_prices_include_tax', $included);
+			}
+		} finally {
+			remove_filter('pre_option_woocommerce_calc_taxes', $yes);
+			remove_filter('woocommerce_find_rates', $find);
+			remove_filter('woocommerce_rate_percent', $percent, 10);
+			remove_filter('woocommerce_rate_compound', $compound, 10);
+		}
+	}
+	
+	private function check_amount($txn, $total, $tax) {
+		$order = $this->orders($txn)[0];
+		$items = $order->get_items();
+		$item = reset($items);
+		$this->same((float) $total, (float) $order->get_total(), "$txn: the total is $total");
+		$this->same((float) $tax, round((float) $order->get_total_tax(), 2), "$txn: of which $tax tax");
+		$this->check(abs($item->get_total() + $item->get_total_tax() - $total) < 0.011, "$txn: the product line adds up to it");
+		$this->same(0.0, (float) $order->get_discount_total(), "$txn: without a made-up discount");
+	}
+	
 	public function test_failed_sale_and_retry() {
 		$this->same(400, $this->send('sale', 'retry', array('WP_ITEM_NUMBER' => $this->run . '-new', 'WP_BUYER_NAME' => "Mary O'Made Up", 'WP_AFFID' => 'aff1')), 'unknown product answers 400');
 		$entry = $this->last();
@@ -196,7 +294,7 @@ class WarriorPlus_Log_Tests {
 		add_action('warriorplus_for_wc_after_order_created', $crash);
 		$thrown = false;
 		try {
-			$this->send('sale', 'crash');
+			$this->send('sale', 'crash', array('WP_SALE_AMOUNT' => '7.50'));
 		} catch (Exception $error) {
 			$thrown = true;
 		}
@@ -213,6 +311,7 @@ class WarriorPlus_Log_Tests {
 		$this->same(true, $this->plugin->ipn->retry($entry->id), 'the retry works');
 		$orders = $this->orders('crash');
 		$this->same(array($half[0]->get_id()), $this->ids($orders), 'and finishes that same order');
+		$this->same(7.5, (float) $orders[0]->get_total(), 'with the amount paid');
 		$this->same(1, count($orders[0]->get_items()), 'with one product');
 		$this->same($this->email(), $orders[0]->get_billing_email(), 'and the customer');
 		
